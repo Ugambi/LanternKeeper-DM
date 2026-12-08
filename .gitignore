@@ -1,0 +1,8 @@
+# Publish only the project's root-level Python source and documentation by default.
+# Add exceptions deliberately after reviewing new files for private information.
+/*
+!/*.py
+!/.gitignore
+!/.env.example
+!/README.md
+!/requirements.txt
