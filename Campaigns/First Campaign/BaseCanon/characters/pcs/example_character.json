@@ -1,0 +1,21 @@
+{
+    "name": "Example Character",
+    "class": "fighter",
+    "scores": [16, 12, 14, 10, 10, 8],
+    "description": "A broad-shouldered traveler wearing a green cloak.",
+    "race": "Human",
+    "background": "A former town guard searching for a missing friend.",
+    "personality": "Loyal and cautious, but willing to help strangers.",
+    "alignment": "Neutral Good",
+    "level": 1,
+    "experience": 0,
+    "health": 110,
+    "mana": 50,
+    "max_health_override": null,
+    "max_mana_override": null,
+    "initiative": 1,
+    "speed": 30,
+    "gold": 10,
+    "inventory": ["Longsword", "Shield", "Backpack"],
+    "learned_abilities": ["Shield Wall"]
+}

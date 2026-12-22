@@ -1,0 +1,19 @@
+{
+  "123": {
+    "current_state": "CHARACTER_CREATION",
+    "players": [],
+    "pending_checks": {},
+    "instructions": [],
+    "ooc_comments": [],
+    "event_overrides": [],
+    "images": [],
+    "roll_frequency": "standard",
+    "character_exemptions": [],
+    "dm_users": [],
+    "entities": [],
+    "scenes": [],
+    "active_scenes": [],
+    "party": [],
+    "tracking_enabled": false
+  }
+}

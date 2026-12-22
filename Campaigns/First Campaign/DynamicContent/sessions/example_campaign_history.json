@@ -1,0 +1,12 @@
+{
+  "123": [
+    {
+      "role": "user",
+      "content": "Example Character: I ask Elian which route Mara took."
+    },
+    {
+      "role": "assistant",
+      "content": "Elian unfolds a rain-spotted map. Mara followed the marked road toward the Old Watchtower. He offers to point out the safest crossing."
+    }
+  ]
+}

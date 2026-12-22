@@ -40,8 +40,220 @@ character and campaign state are saved separately.
 Run the test suite from the project directory with:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -q test_main
+$env:AUTO_CAPTURE_GENERATED = "false"
+.\.venv\Scripts\python.exe -m unittest -q test_core test_main test_telemetry test_desktop
 ```
+
+## Project structure
+
+- `core/` contains frontend-independent game state, character and tracking
+  operations, story prompt assembly, and history rewriting. Importing it does
+  not initialize Discord or require Discord credentials.
+- `src/discord_frontend/` contains Discord events, commands, configuration,
+  persistence, and turn orchestration. `main.py` remains the Discord entry point.
+- `dm_app/` contains the separate desktop engine, session storage, and PySide6
+  interface; its core does not import Qt or Discord.
+- `Campaigns/`, `.env`, and `logs/` remain at the project root.
+
+## Desktop application
+
+The separate PySide6 application does not require Discord credentials:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m dm_app
+```
+
+Select an existing campaign directory, then choose Player or DM mode.
+**This is a trusted-local display setting, not authentication**: anyone who can
+access this computer or the campaign files can choose DM mode or read those
+files. Player mode hides the DM browser, model controls, usage and scene
+details. Do not use it to protect secrets from local users. Character selection
+is also local and is not tied to Discord identity.
+
+The desktop session is saved separately to
+`DynamicContent/desktop/session.json`; it neither imports nor changes Discord
+channel sessions. Use Save and avoid opening the same desktop session in two
+processes at once. BaseCanon and the campaign browser are read-only; approved
+campaign content is used for model context. Set `OPENROUTER_API_KEY` in `.env`
+for narration; `OPENROUTER_MODEL` selects the initial model. The DM can change
+the model in the toolbar. Usage is shown for the latest request when the
+provider supplies it.
+
+Enter `!help` for desktop commands. Create a character using
+`!character create Name | Class | STR DEX CON INT WIS CHA | Description | Race | Background`;
+roll with `!roll strength` (or another ability). The roll is added to the
+conversation; submit another action to continue. DMs can use the existing
+`!dm scene`, `!dm entity`, and `!dm party` tracking commands, and select a
+scene image. Scene and party commands accept an exact character name; if a
+character and entity have the same name, rename the entity to disambiguate.
+Desktop narration streams but does not automatically apply model
+state changes, enforce pending checks, or implement the complete Discord
+command set. Conditions are not currently tracked. Review model rulings and
+update tracked state explicitly. Entity details are DM-only. Scene images are
+private until the DM explicitly selects **Share image with players**; selecting
+a different image makes it private again. The chat history is shared between
+local modes, so do not put DM secrets in chat.
+
+## Campaign file layout
+
+- `Campaigns/<CampaignName>/BaseCanon/` contains durable campaign reference
+  material, such as character sheets, canonical stories, and images. It is the
+  primary model context.
+- `Campaigns/<CampaignName>/DynamicContent/` contains content generated or
+  changed during gameplay, including campaign notes, history, saved history
+  snapshots, and game state.
+- Each campaign has `BaseCanon/characters/{pcs,npcs}`, `factions/`,
+  `locations/{regions,settlements,sites}`, `lore/`, `items/`, `plot/quests/`,
+  `encounters/`, and `rules/`. Missing template files and directories are
+  created without replacing existing canon.
+- Runtime notes, game state, and runtime snapshots live under
+  `DynamicContent/state/`; transcripts and numbered history saves live under
+  `DynamicContent/sessions/`. Review entries live under
+  `DynamicContent/generated/{npcs,locations,lore}/` and `deltas/`.
+  - Review entries belong to their campaign and are not copied by the
+    channel-specific `!dm campaign save` command.
+- Stop older bot processes before upgrading. On the first load of each existing
+  campaign, its old `DynamicContent/` root JSON files are copied to these
+  subdirectories without deleting the originals or replacing existing
+  destinations. Existing destinations take precedence; a conflict is logged.
+  `.layout-copy-complete` marks completion, so old files are not recopied after
+  a later deletion. The old copies are not kept in sync.
+- JSON files in the project root or its `DynamicContent/` directory are not
+  automatically moved or read; campaign data is read from the active campaign.
+
+The local First Campaign includes filled examples for every campaign folder.
+See `Campaigns/First Campaign/README.md` for the template inventory and copying
+instructions. Public canon examples are selectable model context; replace them
+before using a different setting. Generated/delta samples remain unreviewed,
+and `example_*.json` files do not replace active runtime storage. Campaign files
+remain git-ignored, so back up these templates locally if you want to reuse them.
+
+### Campaign metadata and private canon
+
+`BaseCanon/campaign.yaml` is read on each request. It accepts only the following
+optional fields (unknown or duplicate keys are errors):
+
+```yaml
+name: Northlands
+description: A frontier campaign
+system: D&D 5e
+tone: Hopeful adventure
+safety:
+  lines: [graphic violence]
+  veils: [romance]
+```
+
+The four text fields are limited to 4,000 characters each. `lines` and `veils`
+are lists of at most 50 nonempty strings, each at most 500 characters. The
+configuration is sent to the model as campaign context; model compliance is
+not guaranteed.
+
+Files named `secrets.md` or `secrets.txt` are excluded from model context.
+To exclude another entire Markdown or text file, start it with:
+
+```yaml
+---
+visibility: dm
+---
+```
+
+`dm-only` and `private` are also accepted; `public` is the default. Malformed
+front matter fails closed. Put public and secret material in separate files:
+the bot cannot identify unmarked secrets within public text, images, player
+messages, notes, or prior transcripts. It cannot guarantee that a model will
+not infer or reveal information provided elsewhere. DM commands and their
+replies are visible to everyone in the play channel, not only DMs.
+
+### Adding BaseCanon context
+
+1. Use `!dm campaign create <name>` or load the campaign you want to edit.
+2. On the machine running the bot, open `Campaigns\<name>\BaseCanon\` and add
+   UTF-8 `.md` or `.txt` files. For example:
+
+   ```text
+   BaseCanon/
+     campaign.yaml
+     overview.md
+     characters/pcs/Aria.md
+     characters/npcs/Mayor.md
+     locations/settlements/Ashford.md
+     images/Ashford map.md
+     images/Ashford map.webp
+   ```
+
+3. Put broadly relevant setting, starting story, and house rules in `overview.md`.
+   Put character backstories and other focused material in files named after the
+   character, place, or subject. For example, `characters/pcs/Aria.md` might say
+   `Aria is a former royal cartographer seeking her missing mentor.`
+4. Changes are read on the next request; no restart is needed. The loader always
+   selects `overview.md` or `overview.txt`, then selects other files when their
+   complete filename stem matches the request, a saved character name, or an active
+   scene name (case-insensitive; spaces, hyphens, and underscores are interchangeable).
+   For example, mention `Ashford map` to select `Ashford map.md`. Filenames are
+   labels only; folder names do not make a file load automatically.
+
+Selected excerpts are supplied to story, `!dm direct`, and OOC model requests;
+character creation's equipment extraction also receives matching character
+context. Text canon does not automatically create characters or modify their
+saved stats or inventory; a DM can explicitly import a JSON sheet as described
+under **DM character management**. Character descriptions and backgrounds,
+not canon files, remain the evidence for inferred starting equipment. Enforced
+rules, current character stats, and existing event-override behavior still apply.
+
+For an image, put a `.png`, `.jpg`, `.jpeg`, or `.webp` in an `images` folder
+with a same-named `.md` or `.txt` description. Select it by mentioning its stem.
+Vision models receive the image and description; text-only models receive the
+description. Images are limited to 5 MiB each and at most five total, including
+existing saved or attached campaign images. Files such as PDFs and standalone
+images without descriptions are not loaded or OCR'd.
+
+Selected text is capped at 16,000 characters per request, including file labels;
+each text file is limited to 65,536 bytes. Truncation and omitted images are
+logged; selected unreadable, invalid UTF-8, oversized, or invalid image files
+cause the request to fail with an error. Avoid symlinks in `BaseCanon`.
+Everything selected can be sent to OpenRouter and its providers, logged, and
+potentially revealed in model responses. Do not store credentials in campaign
+files; only properly flagged private files are excluded from canon loading.
+
+### Generated content and deltas
+
+DMs can submit generated material for review. These commands do not change
+BaseCanon:
+
+```text
+!dm generated add npcs | Mira | A traveling smith.
+!dm generated list npcs unreviewed
+!dm generated show npcs | <id>
+!dm generated review npcs | <id> | approve
+!dm generated review npcs | <id1>, <id2> | approve
+!dm generated review npcs approve all
+!dm delta add locations/sites/Tower.md | Tower fire | The tower burned.
+!dm delta list unreviewed
+!dm delta show <id>
+!dm delta review <id> | approve
+```
+
+Generated kinds are `npcs`, `locations`, and `lore`; decisions are `approve`
+or `reject`. Bulk approval can select comma-separated IDs, or all unreviewed
+entries of one kind with `!dm generated review <kind> approve all` (also
+`!dm generated review <kind> | all | approve`). Previously rejected entries
+are not included in "all". Lists default to unreviewed entries. A delta must reference an
+existing public Markdown or text file within BaseCanon; it describes a current
+world change without modifying that file. Only approved entries enter model
+context, when their name or the delta target's filename matches the current
+request, a player name, or an active scene. Approved deltas are layered over
+the canon baseline; enforced rules, saved character stats, and existing DM
+event overrides still apply. Review entries are capped at 8,000 context
+characters per request, and omissions are logged. Newer matching entries take
+priority within that budget; later deltas supersede conflicting older changes
+to the same target.
+
+Set `AUTO_CAPTURE_GENERATED=true` to make an additional model request after
+completed story turns to suggest named NPCs, locations, and lore. Suggestions
+are unreviewed and excluded from context until approved. Extraction can add
+latency and cost, may miss or misclassify details, and reports failures after
+the story is delivered.
 
 ## Configuration and privacy
 
@@ -57,22 +269,31 @@ token. `DISCORD_SERVER_ID` is not used.
 | `OPENROUTER_TOOL_MODEL` | Tool-capable fallback for models listed as not supporting tools. |
 | `OPENROUTER_IMAGE_MODEL` | Image generation model; default `google/gemini-2.5-flash-image`. |
 | `OPENROUTER_NO_TOOL_MODELS` | Comma-separated models without tool support; defaults to `meta-llama/llama-3.1-70b-instruct,gryphe/mythomax-l2-13b`. |
-| `OPENROUTER_TEXT_ONLY_MODELS` | Comma-separated models that cannot receive images; same default list as above. |
+| `OPENROUTER_TEXT_ONLY_MODELS` | Comma-separated models that cannot receive images; defaults to `meta-llama/llama-3.1-70b-instruct,gryphe/mythomax-l2-13b,cognitivecomputations/dolphin-mistral-24b-venice-edition`. |
 | `OPENROUTER_STRICT_ROLE_MODELS` | Comma-separated models requiring alternating roles; default `gryphe/mythomax-l2-13b`. |
 | `DISCORD_MEMBERS_INTENT` | Set to `true` and enable Server Members Intent in Discord for `!dm privileges list`. |
-| `LOG_MODEL_IO` | Model request/response logging is on by default; set to `false` to disable it. |
-| `MODEL_IO_MAX_CHARS` | Maximum characters per logged model field; default `6000`. |
+| `AUTO_CAPTURE_GENERATED` | Set to `true` to request review candidates after story turns; off by default. |
+| `LOG_RAW_PROMPTS` | Persist redacted submitted messages, tool schemas and responses in LLM traces; default `false`. |
+| `LOG_LLM_BLOBS` | Write redacted oversized payloads to trace blobs; default `false`. Requires raw logging for messages/tools/responses. |
+| `LLM_TRACE_INLINE_CHARS` | Inline payload limit; default `65536`, minimum `256`. Larger fields are hashed/omitted unless blobs are enabled. |
+| `LLM_TRACE_ARCHIVE_DAYS` | Gzip daily trace files after this many UTC days; default `7`. |
+| `LLM_TRACE_RETENTION_DAYS` | Delete expired traces, blobs, and indexed metrics; default `90`, at least the archive interval. |
+| `OPENROUTER_MAX_RETRIES` | Additional audited HTTP attempts for connection errors, 408/409/429, or 5xx; default `2`. |
 
 Model calls send player messages and campaign context to OpenRouter and its
 model providers and can incur charges. Requests, responses, and errors can
 contain private information. The files `game_state.json`, `campaign_notes.json`,
 `campaign_history.json`, `campaign_saves.json`, campaign backups, images, and
 `logs/` can contain player information or campaign content. Back them up
-privately; model I/O logging is enabled by default.
+privately. Audit metadata is always recorded; raw prompt/response persistence is
+off by default. Old `lanternkeeper.log` and `model_io.log` files are not modified
+or cleaned automatically and may contain unredacted historical content.
 
 The `.gitignore` uses a root-level allowlist: Python source, this README,
-`requirements.txt`, `.env.example`, and `.gitignore` are included; other files
-and directories are ignored by default. Review source and any deliberately added
+`requirements.txt`, `.env.example`, `.gitignore`, and named First Campaign
+template files are included; runtime data, personal campaigns, maps, and other
+files are ignored by default. Copy the example campaign before playing so its
+tracked templates remain examples. Review source and any deliberately added
 exceptions for secrets and personal information before publishing. Ignore rules
 do not remove files already tracked, and force-adding bypasses them. Inspect
 `git status --short` and `git diff --cached` before every push. If secrets have
@@ -82,6 +303,11 @@ before publishing; ignoring a file does not erase it.
 Set `OPENROUTER_PLANNING_MODEL` to a second OpenRouter model ID to enable
 planning mode. `OPENROUTER_MODEL` remains the acting model. Choose
 specific model IDs rather than `openrouter/free` when comparing responses.
+
+Text-only models receive saved image descriptions, not image data. If another
+model rejects image input with OpenRouter's specific no-image-endpoints error,
+the bot logs a warning and retries once with descriptions only. Saved images
+are retained for vision-capable models; unrelated errors still propagate.
 
 Any player can use `!dm setkey` in the configured play channel, then send their
 OpenRouter API key in the bot's DM within 60 seconds. Enable server DMs if
@@ -146,6 +372,16 @@ noted:
   overrides, OOC comments, saved images, scenes, entities, and party membership.
   The phase returns to character creation.
   DM privileges and the selected model are retained.
+- `!dm campaign create <name>` — create a campaign folder with `BaseCanon/` and
+  `DynamicContent/` and make it active.
+- `!dm campaign save <name>` — save this channel's campaign state, notes,
+  history, numbered saves, and live transcript into the named campaign.
+- `!dm campaign load <name>` — load the named campaign's saved data for this
+  channel. Resolve pending checks first.
+- `!dm campaign list` — list created campaigns and mark the active one.
+  If Discord disconnects while sending a campaign-command confirmation, the
+  operation may already have completed. Check the logs and use this command
+  after reconnecting before trying again.
 - `!dm history rewrite <instructions>` — ask the current model to propose a
   history rewrite. Review the preview, then use `!dm history rewrite confirm`
   or `!dm history rewrite cancel`. Long previews are sent as a text attachment,
@@ -417,9 +653,87 @@ commands above to change those fields.
 
 Tracking is **off** by default: the bot gives plain narrative replies with no tool calls, so it is fast and cannot hit tracking errors. Use `!dm tracking on` for combat or whenever you want HP, entities and scenes updated automatically, and `!dm tracking off` to return to plain narration. `!dm tracking` shows the current mode. The setting is saved per channel. Manual `!dm scene`, `!dm entity` and `!dm party` commands work in either mode.
 
-### Model request logging
+Story prompts ask the model to continue from recent events rather than replay a
+scene. If a reply repeats a long verbatim passage from recent DM narration, the
+bot retries once without saving staged changes. If the retry also repeats, it
+reports the problem without saving the turn. Explicit requests to repeat or recap
+a previous response are allowed. This check catches close textual reuse, not
+every paraphrased or conceptually repeated scene; models can still make continuity
+mistakes. Existing campaign history is not rewritten.
 
-Every request sent to a model and every response (message roles and content, tools, tool-call arguments, finish reason, token usage, and error bodies) is written to `logs/model_io.log`, numbered `REQUEST #n` / `RESPONSE #n`. Use it to see why a model returned bad JSON. Long fields are clipped at 6000 characters (`MODEL_IO_MAX_CHARS`); set `LOG_MODEL_IO=false` to turn it off. The file contains player messages and prompts, so treat it as private.
+### Centralized model audit and request counters
+
+- `logs/app.log`: credential-redacted operational messages, queued to a rotating
+  writer (10 MiB, five backups). Model payloads are not written by the HTTP logger.
+- `logs/llm_traces/YYYY-MM-DD.jsonl`: append-only UTC audit events. Each call has
+  one durable `started` event before SDK submission and one finalized
+  `success`/`error` event. They share a `trace_id`; inspection coalesces them into
+  one logical call. A crash can leave only `started`, never a fabricated success.
+- `logs/telemetry.sqlite`: one upserted row per call and per Discord request,
+  with request/time/route-model indexes. A queued worker performs JSONL and SQLite
+  disk I/O off the Discord event loop. A failed start write prevents submission
+  and is explicitly logged; final-write errors are not silently discarded.
+- `logs/llm_traces/blobs/`: optional redacted overflow payloads, referenced by hash.
+
+Every HTTP attempt counts, including explicit SDK-equivalent retries, model
+fallbacks, validation retries, tool-loop followups, timeouts and cancellations.
+`call_index` increases within the request. Retry and tool-loop flags can overlap;
+route/model breakdowns count actual calls, not just successful story turns.
+Routes include `worldgen` (scene selection), `tavern_chat` (narration),
+`state_extract` (split-model tracking, equipment/gold/generated extraction),
+`dm_direct`, `dm_ooc`, history, scene description, and image generation.
+Call status describes the SDK/stream outcome: a successfully returned response
+that later fails gameplay validation remains a successful HTTP call, while its
+replacement is marked as a retry. Reasoning and cached tokens are subsets of
+completion and prompt tokens; they are not added to totals twice.
+
+The centralized wrapper records the exact submitted messages hash after metadata,
+image and role normalization. `canon_ids_json` identifies selected BaseCanon files
+and approved DynamicContent entry files, including fallback narration. Private
+canon filtering still applies. Raw messages, responses and schemas are stored
+only with `LOG_RAW_PROMPTS=true` and are redacted first. Authorization fields,
+Bearer credentials, known bot/player keys and `sk-or-` key patterns are removed.
+Keys have only SHA-256 fingerprints (16 hex characters); `is_byok` means a
+player's OpenRouter key override was used, not necessarily provider-level BYOK.
+Key-setup messages and all key-exchange DMs never enter request or call traces.
+Redaction does not anonymize players or remove unmarked campaign secrets.
+
+Usage comes from OpenRouter's returned accounting, including reasoning/cached
+tokens, credit cost, generation ID, and provider when supplied. Unavailable
+accounting remains `NULL`, not a guessed cost; summary totals sum known values
+only. The CLI also reports calls with unknown costs. No extra generation lookup
+requests are made. For streaming, consume the stream within `async with` and
+request usage from OpenRouter (`stream_options={"include_usage": True}`).
+Aborted/incomplete streams and streams missing usage finalize as `error`.
+
+`ContextVar` scopes wrap accepted guild messages and slash review handlers and
+reset in `finally`. `asyncio.wait_for` tasks inherit the request. Any future
+detached model task must be created with
+`core.request_tracker.spawn_request_task(coroutine, audit_store)` before the
+handler exits; it keeps the parent summary open until child work finishes.
+
+In the configured play channel, DMs (delegated DM privileges or Manage Server/
+Administrator) can use `/usage request [request_id]` and `/trace <trace_id>`.
+Results are ephemeral, scoped to that guild/channel, and never posted publicly.
+Commands are synced at startup; the bot needs Discord's `applications.commands`
+scope. Omit the request ID to review the latest non-review interaction.
+
+Offline, without loading Discord configuration or keys:
+
+```powershell
+python .\scripts\inspect_telemetry.py top --limit 10
+python .\scripts\inspect_telemetry.py totals --by all
+python .\scripts\inspect_telemetry.py lookup --request-id REQUEST_ID
+python .\scripts\inspect_telemetry.py lookup --trace-id TRACE_ID
+```
+
+`totals --by route|model|date` changes aggregation. `--logs-dir` before the
+subcommand selects another log directory. Rotation/retention runs at startup
+and on the first write of each UTC day; old traces are compressed, then deleted
+at the retention threshold along with old SQLite rows and blobs. These local
+files are sensitive, not tamper-proof or encrypted; restrict filesystem access
+and back them up privately. A JSONL/SQLite write interrupted between stores is
+not a cross-file transaction; the durable JSONL event remains available.
 
 ### Acting for another character and fallback replies
 
@@ -440,6 +754,7 @@ resetting the campaign. For example:
 !dm character list
 !dm character show @user
 !dm character create @user | Aria | Wizard | 10 14 12 18 13 8 | Silver-haired | Elf | Cartographer | Curious
+!dm character import @user | Aria.json
 !dm character set @user | race | Corvum
 !dm character set @user | intelligence | 18
 !dm character set @user | inventory_add | Silver Key
@@ -453,9 +768,11 @@ Replace `@user` with a Discord mention. Deletion is permanent, removes the
 character from scenes and the party, and requires confirmation. Editing or
 deleting a character with a pending check is blocked until it is resolved.
 `!dm character help` lists all editable fields. Inventory and learned abilities
-can be replaced with JSON arrays; `[]` clears them. Class and ability changes
-must remain compatible with the character's current learned abilities and HP
-or mana. Reduce those first if needed. Class changes do not replace inventory.
+can be replaced with JSON arrays; `[]` clears them. For normally created
+characters, class and ability changes must remain compatible with the current
+learned abilities. Imported characters allow custom abilities as described below.
+HP and mana must remain within their maxima; reduce them first if needed. Class
+changes do not replace inventory.
 
 Health and mana maxima can be set using `max_health` and `max_mana`, or reset to
 their ability-derived values using `default`; lower current health or mana
@@ -463,6 +780,60 @@ first if necessary. XP and level are edited independently. The Discord owner is
 not editable; to change owners, delete and recreate the character. DM-created
 characters use the DM's configured player API key, if any, for equipment
 extraction; otherwise they use the bot's configured key.
+
+#### Importing a BaseCanon character
+
+Create `Campaigns\<campaign>\BaseCanon\characters\pcs\Aria.json` as UTF-8 JSON
+(the older `characters\Aria.json` location is also supported):
+
+```json
+{
+  "name": "Aria",
+  "class": "wizard",
+  "scores": [10, 14, 12, 18, 13, 8],
+  "description": "Silver-haired, with a green cloak",
+  "race": "Elf",
+  "background": "Former royal cartographer",
+  "personality": "Curious and loyal",
+  "inventory": ["Quarterstaff", "Spellbook"]
+}
+```
+
+In the character-creation phase, a DM runs
+`!dm character import @user | Aria.json`, replacing `@user` with a Discord
+mention. The six scores are STR, DEX, CON, INT, WIS, CHA; the same class and
+stat validation used by `!dm character create` applies. `name`, `class`,
+`scores`, `description`, `race`, and `background` are required. Optional
+fields are `personality`, `alignment`, `health`, `mana`, `experience`, `level`,
+`inventory`, `gold`, `learned_abilities`, `max_health_override`, and
+`max_mana_override`, `initiative`, and `speed`. Unknown fields are rejected.
+Initiative defaults to the Dexterity modifier and speed to 30; both are saved
+with the character, including for previously saved characters when next saved.
+If `inventory` is omitted,
+the existing starter kit and equipment-extraction process is used; an explicit
+array, including `[]`, is used as written.
+
+Imports may specify any number of custom `learned_abilities`, including names
+outside the class list. Each must be a nonempty, single-line string of at most
+100 characters. These are stored as descriptions, not automatically implemented
+mechanical effects. The normal `!character learn` command still offers only the
+class list and follows its existing level-based progression. A DM may also edit
+an imported character's custom abilities using `!dm character set`.
+
+If imported `health` or `mana` exceeds its ability-derived maximum and the
+corresponding maximum override is absent or `null`, the import sets that maximum
+override to the supplied current value. An explicit lower maximum is rejected;
+negative or non-integer values remain invalid. Imported maxima persist with the
+character and can later be changed through the normal DM controls.
+
+An import for a user with a character first previews the replacement. The same
+DM must confirm with `!dm character import @user | Aria.json | confirm` within
+10 minutes. Replacement permanently removes the old character from the party
+and scenes; pending checks must be resolved first. If the sheet, campaign, or
+game state changes after the preview, request a new preview. The JSON file
+is not changed or automatically reimported, and edits to it do not change saved
+gameplay state. JSON sheets are for import, not model reference context; add a
+same-named `.md` file separately for narrative details.
 
 ### Inventory and progression
 
@@ -583,17 +954,18 @@ where they do not conflict with the implemented homebrew mechanics, while
 encouraging creative actions. The model's rule interpretations are not enforced
 by the bot; the DM can make the final ruling.
 
-Characters, exemptions, and campaign phase save automatically to `game_state.json` beside
-the script and are restored on restart. Campaign instructions are also saved
+Characters, exemptions, and campaign phase save automatically to
+`DynamicContent/state/game_state.json` and are restored on restart. Campaign instructions are also saved
 there and included in future story requests; they are separate from notes.
 
 Notes are sent to the model as campaign context and saved in
-`campaign_notes.json` beside the script. Commands and notes are visible in the
+`DynamicContent/state/campaign_notes.json`. Commands and notes are visible in the
 play channel, so do not put GM secrets or sensitive information there.
 Notes are saved automatically in `campaign_notes.json`. History is saved only
-when a GM uses `!dm history save`, in `campaign_history.json` beside the script.
+when a GM uses `!dm history save`, in `DynamicContent/sessions/campaign_history.json`.
 `!dm history clear` resets only the current channel's campaign. It does not
-delete Discord messages or separately created backups. If
+delete Discord messages, separately created backups, or generated-content
+and delta review entries. If
 the bot reports an incomplete reset, fix the storage error and retry the command.
 Save first to include recent turns in `!dm history show`. Long histories and
 retries after incomplete responses require multiple model requests, which may
@@ -617,17 +989,19 @@ reason. The separate model I/O log can include prompt and response text.
 Free models may be rate-limited or temporarily unavailable; choose another
 model with `OPENROUTER_MODEL` if needed.
 
-### Project structure
+### Source modules
 
-- `main.py` starts the bot and registers its Discord events.
-- `message_handlers.py` handles Discord events, message routing, and story requests.
-- `story_management.py` handles DM commands, campaign history, and scene management.
-- `ooc_management.py` handles OOC comments, previews, and confirmed character changes.
-- `campaign_images.py` validates and formats attached campaign reference images.
-- `campaign_tracking.py` manages scenes, entities, party membership, and model tools.
-- `character_management.py` handles character commands and character summaries.
-- `bot_context.py` holds configuration, shared runtime state, and JSON persistence.
-- `gamestate.py` and `character_options.py` define game rules and character data.
-- `starter_kits.py` defines the initial inventory for each class.
-- `message_utils.py` provides Discord message splitting.
+- `main.py` starts the Discord bot and registers its events.
+- `src/discord_frontend/message_handlers.py` routes messages and story requests.
+- `src/discord_frontend/story_management.py` dispatches DM commands through a
+  command tree and visitor; its handlers and `ooc_management.py` handle DM and
+  OOC actions. `character_management.py` handles character commands.
+- `src/discord_frontend/bot_context.py` holds configuration, runtime state, and
+  JSON persistence; `campaign_tracking.py` handles Discord tracking commands.
+- `core/gamestate.py`, `character_options.py`, and `starter_kits.py` define
+  game rules and character data.
+- `core/character_management.py`, `campaign_tracking.py`, and
+  `story_management.py` provide shared game and story operations.
+- `core/campaign_images.py` validates and formats campaign reference images;
+  `core/message_utils.py` provides message formatting and splitting.
 

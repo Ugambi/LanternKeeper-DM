@@ -1,0 +1,14 @@
+name: First Campaign
+description: >-
+  Template adventure in the Greyfen Reach. The party begins in Ashford and
+  investigates a missing scout near the Old Watchtower. Replace this example
+  setting before using the folder for a different campaign.
+system: D&D-inspired adventure using the bot's implemented character and roll rules
+tone: Hopeful frontier mystery, vivid locations, helpful strangers, and meaningful choices
+safety:
+  lines:
+    - Sexual violence
+    - Graphic harm to children
+  veils:
+    - Intimate relationships
+    - Graphic injury detail

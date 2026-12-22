@@ -1,4 +1,4 @@
-# Publish only the project's root-level Python source and documentation by default.
+# Publish only the project's Python source and documentation by default.
 # Add exceptions deliberately after reviewing new files for private information.
 /*
 !/*.py
@@ -6,3 +6,95 @@
 !/.env.example
 !/README.md
 !/requirements.txt
+!/core/
+/core/**
+!/core/**/
+!/core/**/*.py
+!/src/
+/src/**
+!/src/**/
+!/src/**/*.py
+!/dm_app/
+/dm_app/**
+!/dm_app/**/
+!/dm_app/**/*.py
+!/scripts/
+/scripts/**
+!/scripts/*.py
+
+# Ignore local environments, credentials, caches, logs, and runtime data.
+**/.env
+**/.env.*
+!/.env.example
+**/.venv/
+**/venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/logs/
+**/data/
+**/cache/
+**/.cache/
+**/private/
+**/personal/
+**/backups/
+**/output/
+**/outputs/
+**/temp/
+**/tmp/
+**/Campaigns/
+**/campaigns/
+**/BaseCanon/
+**/DynamicContent/
+**/generated/
+**/sessions/
+**/state/
+**/deltas/
+
+# Publish only the named, synthetic First Campaign templates. All other
+# campaigns, maps, live saves, backups, and newly generated entries stay local.
+!/Campaigns/
+/Campaigns/*
+!/Campaigns/First Campaign/
+/Campaigns/First Campaign/*
+!/Campaigns/First Campaign/README.md
+!/Campaigns/First Campaign/BaseCanon/
+/Campaigns/First Campaign/BaseCanon/**
+!/Campaigns/First Campaign/BaseCanon/**/
+!/Campaigns/First Campaign/BaseCanon/campaign.yaml
+!/Campaigns/First Campaign/BaseCanon/characters/characters.md
+!/Campaigns/First Campaign/BaseCanon/characters/example_character.json
+!/Campaigns/First Campaign/BaseCanon/characters/pcs/Example Character.md
+!/Campaigns/First Campaign/BaseCanon/characters/pcs/example_character.json
+!/Campaigns/First Campaign/BaseCanon/characters/npcs/Elian Reed.md
+!/Campaigns/First Campaign/BaseCanon/characters/npcs/Mara Vale.md
+!/Campaigns/First Campaign/BaseCanon/encounters/Watchtower Crossing.md
+!/Campaigns/First Campaign/BaseCanon/factions/Lantern Guild.md
+!/Campaigns/First Campaign/BaseCanon/items/Wayfinder Lantern.md
+!/Campaigns/First Campaign/BaseCanon/locations/locations.md
+!/Campaigns/First Campaign/BaseCanon/locations/regions/Greyfen Reach.md
+!/Campaigns/First Campaign/BaseCanon/locations/settlements/Ashford.md
+!/Campaigns/First Campaign/BaseCanon/locations/sites/Old Watchtower.md
+!/Campaigns/First Campaign/BaseCanon/lore/cosmology.md
+!/Campaigns/First Campaign/BaseCanon/lore/lore.md
+!/Campaigns/First Campaign/BaseCanon/lore/myths.md
+!/Campaigns/First Campaign/BaseCanon/lore/timeline.md
+!/Campaigns/First Campaign/BaseCanon/plot/arcs.md
+!/Campaigns/First Campaign/BaseCanon/plot/secrets.md
+!/Campaigns/First Campaign/BaseCanon/plot/quests/The Missing Scout.md
+!/Campaigns/First Campaign/BaseCanon/rules/voice_and_tone.md
+!/Campaigns/First Campaign/DynamicContent/
+/Campaigns/First Campaign/DynamicContent/**
+!/Campaigns/First Campaign/DynamicContent/**/
+!/Campaigns/First Campaign/DynamicContent/dynamic_content.md
+!/Campaigns/First Campaign/DynamicContent/sessions/example_session.md
+!/Campaigns/First Campaign/DynamicContent/sessions/example_campaign_history.json
+!/Campaigns/First Campaign/DynamicContent/state/example_state.md
+!/Campaigns/First Campaign/DynamicContent/state/example_game_state.json
+!/Campaigns/First Campaign/DynamicContent/state/example_campaign_notes.json
+!/Campaigns/First Campaign/DynamicContent/generated/generated.md
+!/Campaigns/First Campaign/DynamicContent/generated/npcs/00000000000000000000000000000001.json
+!/Campaigns/First Campaign/DynamicContent/generated/locations/00000000000000000000000000000002.json
+!/Campaigns/First Campaign/DynamicContent/generated/lore/00000000000000000000000000000003.json
+!/Campaigns/First Campaign/DynamicContent/deltas/00000000000000000000000000000004.json

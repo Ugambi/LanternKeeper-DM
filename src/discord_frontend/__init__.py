@@ -1,0 +1,1 @@
+"""Discord frontend for LanternKeeper."""

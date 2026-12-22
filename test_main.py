@@ -3,7 +3,10 @@ import base64
 import copy
 import os
 import json
+import logging
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,17 +20,16 @@ os.environ.update(
 )
 
 import main
-import bot_context as app
-import campaign_images
-import campaign_tracking
-import character_management as characters
-import gamestate
-import message_handlers as handlers
-import message_utils
-import ooc_management
-import starter_kits
-import story_management as story
-from character_options import XP_THRESHOLDS
+from src.discord_frontend import bot_context as app
+from core import base_canon, campaign_images, gamestate, message_utils, starter_kits
+from core.campaign_data import prepare_campaign
+from core.review_content import add_entry, list_entries, review_entry
+from src.discord_frontend import campaign_tracking
+from src.discord_frontend import character_management as characters
+from src.discord_frontend import message_handlers as handlers
+from src.discord_frontend import model_io_log, ooc_management, review_management
+from src.discord_frontend import story_management as story
+from core.character_options import XP_THRESHOLDS
 
 
 real_extract_starting_equipment = characters.extract_starting_equipment
@@ -43,6 +45,14 @@ def model_response(narrative, check_ability=None):
 def ooc_response(reply, action=None):
     content = json.dumps({"reply": reply, "action": action})
     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")])
+
+
+def character_sheet():
+    return {
+        "name": "Borin", "class": "fighter", "scores": [14, 12, 14, 10, 10, 10],
+        "description": "Broad-shouldered", "race": "Dwarf", "background": "Guard",
+        "inventory": ["Axe", "Shield"], "health": 70, "gold": 20,
+    }
 
 
 def tool_response(*calls):
@@ -74,9 +84,469 @@ def make_message(channel_id=123, content="I open the door.", bot=False, gm=False
     return message
 
 
+class ModelIOLogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_client_setup_and_hooks_store_unique_records(self):
+        import httpx
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_io.log"
+            original_handlers = model_io_log.model_io_logger.handlers[:]
+            model_io_log.model_io_logger.handlers = []
+            clients = []
+            try:
+                with patch.dict(os.environ, {"LOG_MODEL_IO": "true"}):
+                    clients = [model_io_log.build_http_client(Path(directory)) for _ in range(2)]
+                handlers = [
+                    handler for handler in model_io_log.model_io_logger.handlers
+                    if handler not in original_handlers
+                ]
+                self.assertEqual(len(handlers), 1)
+                for content in ("Same", "Same", "Changed", "Same\n"):
+                    request = httpx.Request("POST", "https://example.test", json={
+                        "messages": [{"role": "user", "content": content}],
+                    })
+                    await model_io_log._log_request(request)
+                    response = httpx.Response(200, request=request, json={
+                        "choices": [{"message": {"content": "Answer"}}],
+                    })
+                    await model_io_log._log_response(response)
+                records = list(model_io_log._records(path))
+                self.assertEqual(len(records), 4)
+                self.assertEqual(sum("REQUEST #" in record for record in records), 3)
+                self.assertEqual(sum("RESPONSE #" in record for record in records), 1)
+            finally:
+                for client in clients:
+                    await client.aclose()
+                for handler in model_io_log.model_io_logger.handlers[:]:
+                    if handler not in original_handlers:
+                        model_io_log.model_io_logger.removeHandler(handler)
+                        handler.close()
+                model_io_log.model_io_logger.handlers = original_handlers
+
+    def test_duplicates_are_checked_after_restart_and_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_io.log"
+            path.with_name("model_io.log.1").write_text(
+                "2026-12-01 01:02:03,000 REQUEST #1 POST https://example.test\nold\n",
+                encoding="utf-8",
+            )
+            path.write_text(
+                "2026-12-02 01:02:03,000 RESPONSE #1\nanswer\n", encoding="utf-8",
+            )
+            handler = model_io_log._UniqueRotatingFileHandler(path)
+            handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+            logger = logging.Logger("test-model-io")
+            logger.addHandler(handler)
+            try:
+                logger.warning("REQUEST #99 POST https://example.test\nold")
+                logger.warning("RESPONSE #99\nanswer")
+                self.assertEqual(len(list(model_io_log._records(path))), 1)
+                handler.maxBytes = 1
+                logger.warning("REQUEST #100 POST https://example.test\nnew")
+                handler.maxBytes = 0
+                logger.warning("REQUEST #101 POST https://example.test\nnew")
+                self.assertEqual(len(list(model_io_log._records(path))), 1)
+                self.assertIn("new", path.read_text(encoding="utf-8"))
+            finally:
+                handler.close()
+
+    def test_cleanup_preserves_first_record_and_changed_payloads(self):
+        first = "2026-12-01 01:02:03,000 REQUEST #1 POST https://example.test\r\nsame\r\n"
+        changed = "2026-12-01 01:02:04,000 REQUEST #2 POST https://example.test\r\nchanged\r\n"
+        duplicate = "2026-12-02 01:02:03,000 REQUEST #20 POST https://example.test\r\nsame\r\n"
+        response = "2026-12-02 01:02:04,000 RESPONSE #20\r\nsame\r\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_io.log"
+            path.write_bytes((first + changed + duplicate + response).encode("utf-8"))
+            self.assertEqual(model_io_log.deduplicate_log(path), 1)
+            self.assertEqual(path.read_bytes(), (first + changed + response).encode("utf-8"))
+            self.assertEqual(model_io_log.deduplicate_log(path), 0)
+
+
 class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
+    def test_base_canon_selects_matching_names_and_refreshes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "overview.md").write_text("The north is cold.", encoding="utf-8")
+            (root / "characters").mkdir()
+            aria = root / "characters" / "Aria.md"
+            aria.write_text("Aria knows the mayor.", encoding="utf-8")
+            (root / "characters" / "Borin.md").write_text("Borin's secret.", encoding="utf-8")
+            messages = base_canon.load_canon(root, "Explore", ["Aria"], "test/acting")
+            content = json.dumps(messages)
+            self.assertIn("The north is cold.", content)
+            self.assertIn("characters/Aria.md", content)
+            self.assertNotIn("Borin", content)
+            aria.write_text("Aria found a map.", encoding="utf-8")
+            self.assertIn("Aria found a map.", json.dumps(base_canon.load_canon(root, "", ["Aria"], "test/acting")))
+            (root / "Ashford_map.md").write_text("The village has a bridge.", encoding="utf-8")
+            matched = base_canon.load_canon(root, "I inspect the Ashford-map.", [], "test/acting")
+            self.assertIn("The village has a bridge.", json.dumps(matched))
+
+    def test_base_canon_limits_text_and_reports_invalid_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            overview = root / "overview.md"
+            overview.write_text("x" * 20000, encoding="utf-8")
+            with self.assertLogs("lanternkeeper", level="WARNING"):
+                messages = base_canon.load_canon(root, "", [], "test/acting")
+            parts = messages[1]["content"]
+            self.assertEqual(sum(len(part["text"]) for part in parts), base_canon.MAX_CANON_CHARS)
+            overview.write_bytes(b"\xff")
+            with self.assertRaises(base_canon.CanonError):
+                base_canon.load_canon(root, "", [], "test/acting")
+            overview.write_bytes(b"x" * (base_canon.MAX_FILE_BYTES + 1))
+            with self.assertRaises(base_canon.CanonError):
+                base_canon.load_canon(root, "", [], "test/acting")
+
+    async def test_campaign_metadata_reaches_all_model_requests_and_fails_closed(self):
+        from openai import OpenAIError
+
+        with tempfile.TemporaryDirectory() as directory:
+            paths = prepare_campaign(Path(directory) / "Campaign")
+            metadata = paths.base_canon / "campaign.yaml"
+            metadata.write_text("tone: hopeful\nsafety:\n  lines: [cruelty]\n", encoding="utf-8")
+            sent = AsyncMock(return_value=SimpleNamespace())
+            with patch.object(app, "BASECANON_DIR", paths.base_canon), patch.object(app, "_create_request", sent):
+                await app._create_with_role_rules(model="test/model", messages=[{"role": "user", "content": "Hello"}])
+                self.assertIn("hopeful", str(sent.await_args.kwargs["messages"]))
+                self.assertIn("cruelty", str(sent.await_args.kwargs["messages"]))
+                canon = base_canon.load_canon(paths.base_canon, "", [], "test/model")
+                await app._create_with_role_rules(model="test/model", messages=canon)
+                self.assertEqual(str(sent.await_args.kwargs["messages"]).count("[BaseCanon: campaign.yaml]"), 1)
+                await app._create_with_role_rules(model=app.IMAGE_MODEL, messages=[{"role": "user", "content": "A map"}])
+                image_messages = sent.await_args.kwargs["messages"]
+                self.assertEqual(image_messages[0]["role"], "user")
+                self.assertIn("hopeful", image_messages[0]["content"])
+                sent.reset_mock()
+                metadata.write_text("tone: darker\n", encoding="utf-8")
+                with self.assertRaises(OpenAIError):
+                    await app._create_with_role_rules(model="test/model", messages=canon)
+                sent.assert_not_awaited()
+                metadata.write_text("safety: invalid", encoding="utf-8")
+                with self.assertRaises(OpenAIError):
+                    await app._create_with_role_rules(model="test/model", messages=[{"role": "user", "content": "Hello"}])
+                sent.assert_not_awaited()
+
+    def test_base_canon_rejects_symlinked_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "BaseCanon"
+            root.mkdir()
+            outside = Path(directory) / "outside.md"
+            outside.write_text("Private.", encoding="utf-8")
+            try:
+                (root / "overview.md").symlink_to(outside)
+            except OSError as exc:
+                self.skipTest(f"Creating symlinks is unavailable: {exc}")
+            with self.assertRaises(base_canon.CanonError):
+                base_canon.load_canon(root, "", [], "test/acting")
+
+    def test_base_canon_images_and_strict_role_conversion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            images = root / "images"
+            images.mkdir()
+            (images / "map.md").write_text("A red tower.", encoding="utf-8")
+            (images / "map.png").write_bytes(b"\x89PNG\r\n\x1a\nx")
+            messages = base_canon.load_canon(root, "map", [], "test/vision")
+            self.assertIn("image_url", json.dumps(messages))
+            self.assertIn("image_url", json.dumps(app.alternate_roles(messages)))
+            with patch.dict(os.environ, {"OPENROUTER_TEXT_ONLY_MODELS": "test/text"}):
+                text = base_canon.load_canon(root, "map", [], "test/text")
+            self.assertIn("A red tower.", json.dumps(text))
+            self.assertNotIn("image_url", json.dumps(text))
+            with self.assertLogs("lanternkeeper", level="WARNING"):
+                capped = base_canon.load_canon(root, "map", [], "test/vision", image_slots=0)
+            self.assertNotIn("image_url", json.dumps(capped))
+
+    async def test_base_canon_is_used_for_story_direct_and_ooc(self):
+        self.authorize_player()
+        state = app.game_states[123]
+        state.tracking_enabled = False
+        app.save_game_state(123, state)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "overview.md").write_text("The moon is green.", encoding="utf-8")
+            request = AsyncMock(side_effect=[
+                model_response("The moon rises."),
+                SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Green.", tool_calls=[]))]),
+                ooc_response("Green."),
+            ])
+            with patch.object(app, "BASECANON_DIR", root), patch.object(app.llm.chat.completions, "create", request):
+                await main.on_message(make_message(content="I look up."))
+                await main.on_message(make_message(content="!dm direct What color is the moon?", gm=True))
+                await main.on_message(make_message(content="!dm ooc What color is the moon?", gm=True))
+            self.assertEqual(request.await_count, 3)
+            for call in request.await_args_list:
+                self.assertIn("The moon is green.", json.dumps(call.kwargs["messages"]))
+
+    async def test_base_canon_character_story_and_image_reach_story_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for folder in ("characters", "story", "images"):
+                (root / folder).mkdir()
+            (root / "characters" / "Borin.json").write_text(json.dumps(character_sheet()), encoding="utf-8")
+            (root / "story" / "Old Road.md").write_text(
+                "The old road leads to a ruined tower.", encoding="utf-8",
+            )
+            (root / "images" / "Ashford map.md").write_text(
+                "The tower lies north of Ashford.", encoding="utf-8",
+            )
+            image = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+                "/x8AAwMCAO+/aN8AAAAASUVORK5CYII="
+            )
+            (root / "images" / "Ashford map.png").write_bytes(image)
+            request = AsyncMock(return_value=model_response("You see the tower."))
+            with patch.object(app, "BASECANON_DIR", root), \
+                 patch.object(app.llm.chat.completions, "create", request):
+                imported = make_message(content="!dm character import <@2> | Borin.json", gm=True)
+                await main.on_message(imported)
+                self.assertIn("Character imported", imported.reply.await_args.args[0])
+                self.assertEqual(app.load_game_states()[123].players[2].name, "Borin")
+                action = make_message(content="I follow the Old Road and study the Ashford map.", user_id=2)
+                await main.on_message(action)
+            request.assert_awaited_once()
+            messages = request.await_args.kwargs["messages"]
+            payload = json.dumps(messages)
+            self.assertIn("The old road leads to a ruined tower.", payload)
+            self.assertIn("The tower lies north of Ashford.", payload)
+            self.assertIn("Borin", payload)
+            self.assertTrue(any(
+                part.get("image_url", {}).get("url") == "data:image/png;base64," + base64.b64encode(image).decode()
+                for message in messages if isinstance(message.get("content"), list)
+                for part in message["content"]
+            ))
+            self.assertIn("You see the tower.", action.reply.await_args.args[0])
+
+    async def test_base_canon_error_does_not_save_story_turn(self):
+        self.authorize_player()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "overview.md").write_bytes(b"\xff")
+            request = AsyncMock()
+            with patch.object(app, "BASECANON_DIR", root), patch.object(app.llm.chat.completions, "create", request):
+                message = make_message(content="I look up.")
+                await main.on_message(message)
+            request.assert_not_awaited()
+            self.assertIn("Could not read BaseCanon", message.reply.await_args.args[0])
+            self.assertNotIn("123", app.campaign_transcripts)
+
+    async def test_character_equipment_extraction_uses_canon_only_as_context(self):
+        state = gamestate.GameStateManager()
+        player = state.create_player(
+            1, "Aria", "wizard", [10] * 6,
+            description="A traveler", race="Human", background="An apprentice",
+        )
+        response = SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content='{"additions": [], "replacements": []}'),
+            finish_reason="stop",
+        )])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Aria.md").write_text("Aria once lost a silver sword.", encoding="utf-8")
+            request = AsyncMock(return_value=response)
+            with patch.object(app, "BASECANON_DIR", root), patch.object(app.llm.chat.completions, "create", request):
+                result = await real_extract_starting_equipment(player, 123, 1)
+            self.assertIn("Aria once lost a silver sword.", json.dumps(request.await_args.kwargs["messages"]))
+            self.assertEqual(result.inventory, player.inventory)
+            self.assertNotIn("silver sword", result.inventory)
+
+    def test_base_canon_switches_with_campaign_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "first"
+            second = Path(directory) / "second"
+            first.mkdir()
+            second.mkdir()
+            (first / "overview.md").write_text("First setting", encoding="utf-8")
+            (second / "overview.md").write_text("Second setting", encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", first):
+                self.assertIn("First setting", json.dumps(app.base_canon_messages(123, "", "test/acting")))
+            with patch.object(app, "BASECANON_DIR", second):
+                result = json.dumps(app.base_canon_messages(123, "", "test/acting"))
+                self.assertIn("Second setting", result)
+                self.assertNotIn("First setting", result)
+
+    def test_campaign_storage_is_nested_under_campaign_folder(self):
+        self.assertEqual(app.CAMPAIGN_DIR, app.CAMPAIGNS_DIR / app.CAMPAIGN_NAME)
+        self.assertEqual(app.BASECANON_DIR, app.CAMPAIGN_DIR / "BaseCanon")
+        self.assertEqual(app.DYNAMICCONTENT_DIR, app.CAMPAIGN_DIR / "DynamicContent")
+
+    def test_create_list_and_validate_named_campaign(self):
+        with tempfile.TemporaryDirectory() as directory:
+            campaigns_dir = Path(directory) / "Campaigns"
+            with patch.object(app, "CAMPAIGNS_DIR", campaigns_dir), patch.object(
+                app, "ACTIVE_CAMPAIGN_PATH", campaigns_dir / "current_campaign.txt"
+            ):
+                basecanon, dynamic = app.create_campaign("The Empty Keep")
+                self.assertTrue(basecanon.is_dir())
+                self.assertTrue(dynamic.is_dir())
+                self.assertEqual(app.list_campaigns(), ["The Empty Keep"])
+                with self.assertRaises(ValueError):
+                    app.validate_campaign_name("../Unsafe")
+
+    def test_character_import_prefers_new_pc_directory_and_supports_old_location(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = prepare_campaign(Path(directory) / "Campaign")
+            characters_dir = paths.base_canon / "characters"
+            legacy = characters_dir / "Aria.json"
+            preferred = characters_dir / "pcs" / "Aria.json"
+            legacy.write_text('{"name": "Legacy"}', encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", paths.base_canon):
+                self.assertEqual(characters.read_character_sheet("Aria.json")[0]["name"], "Legacy")
+                preferred.write_text('{"name": "Current"}', encoding="utf-8")
+                self.assertEqual(characters.read_character_sheet("Aria.json")[0]["name"], "Current")
+
+    def test_save_and_load_named_campaign_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            campaigns_dir = root / "Campaigns"
+            active_path = campaigns_dir / "current_campaign.txt"
+            with patch.object(app, "CAMPAIGNS_DIR", campaigns_dir), patch.object(
+                app, "ACTIVE_CAMPAIGN_PATH", active_path
+            ), patch.object(app, "CAMPAIGN_NAME", app.CAMPAIGN_NAME), patch.object(
+                app, "CAMPAIGN_DIR", app.CAMPAIGN_DIR
+            ), patch.object(app, "BASECANON_DIR", app.BASECANON_DIR), patch.object(
+                app, "DYNAMICCONTENT_DIR", app.DYNAMICCONTENT_DIR
+            ), patch.object(app, "NOTES_PATH", app.NOTES_PATH), patch.object(
+                app, "HISTORY_PATH", app.HISTORY_PATH
+            ), patch.object(app, "SAVES_PATH", app.SAVES_PATH), patch.object(
+                app, "GAME_STATE_PATH", app.GAME_STATE_PATH
+            ), patch.object(app, "RUNTIME_PATH", app.RUNTIME_PATH):
+                app.create_campaign("Test Campaign")
+                app.set_active_campaign("Test Campaign")
+                for path, folder, filename in (
+                    (app.NOTES_PATH, "state", "campaign_notes.json"),
+                    (app.HISTORY_PATH, "sessions", "campaign_history.json"),
+                    (app.SAVES_PATH, "sessions", "campaign_saves.json"),
+                    (app.GAME_STATE_PATH, "state", "game_state.json"),
+                    (app.RUNTIME_PATH, "state", "campaign_runtime.json"),
+                ):
+                    self.assertEqual(path, campaigns_dir / "Test Campaign" / "DynamicContent" / folder / filename)
+                app.campaign_notes["123"] = "The inn is flooded."
+                app.saved_campaign_history["123"] = [{"role": "assistant", "content": "The door opens."}]
+                app.campaign_transcripts["123"] = [{"role": "assistant", "content": "The door opens."}]
+                app.campaign_saves["123"] = {"counter": 1, "saves": {"1": {
+                    "saved_at": "2026-12-19", "history": [{"role": "assistant", "content": "Saved."}],
+                }}}
+                state = gamestate.GameStateManager()
+                app.game_states[123] = state
+
+                self.assertEqual(app.save_campaign_snapshot(123, "Test Campaign"), "Test Campaign")
+
+                app.campaign_notes.pop("123")
+                app.saved_campaign_history.pop("123")
+                app.campaign_transcripts.pop("123")
+                app.campaign_saves.pop("123")
+                app.game_states.pop(123)
+
+                self.assertEqual(app.load_campaign_snapshot(123, "Test Campaign"), "Test Campaign")
+                self.assertEqual(app.campaign_notes["123"], "The inn is flooded.")
+                self.assertEqual(app.saved_campaign_history["123"][0]["content"], "The door opens.")
+                self.assertIn(123, app.game_states)
+
+    async def test_dm_campaign_create_and_list_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            campaigns_dir = Path(directory) / "Campaigns"
+            with patch.object(app, "CAMPAIGNS_DIR", campaigns_dir), patch.object(
+                app, "ACTIVE_CAMPAIGN_PATH", campaigns_dir / "current_campaign.txt"
+            ), patch.object(app, "CAMPAIGN_NAME", app.CAMPAIGN_NAME), patch.object(
+                app, "CAMPAIGN_DIR", app.CAMPAIGN_DIR
+            ), patch.object(app, "BASECANON_DIR", app.BASECANON_DIR), patch.object(
+                app, "DYNAMICCONTENT_DIR", app.DYNAMICCONTENT_DIR
+            ), patch.object(app, "NOTES_PATH", app.NOTES_PATH), patch.object(
+                app, "HISTORY_PATH", app.HISTORY_PATH
+            ), patch.object(app, "SAVES_PATH", app.SAVES_PATH), patch.object(
+                app, "GAME_STATE_PATH", app.GAME_STATE_PATH
+            ), patch.object(app, "RUNTIME_PATH", app.RUNTIME_PATH):
+                app.game_states[123] = gamestate.GameStateManager()
+                message = make_message(content="!dm campaign create The Empty Keep", gm=True)
+                await main.on_message(message)
+                message.reply.assert_awaited_once()
+                self.assertIn("The Empty Keep", message.reply.await_args.args[0])
+                self.assertTrue((campaigns_dir / "The Empty Keep" / "BaseCanon").is_dir())
+                self.assertTrue((campaigns_dir / "The Empty Keep" / "DynamicContent").is_dir())
+
+                message = make_message(content="!dm campaign list", gm=True)
+                await main.on_message(message)
+                self.assertIn("The Empty Keep (active)", message.reply.await_args.args[0])
+
+    async def test_campaign_reply_network_failure_does_not_report_operation_failure(self):
+        import aiohttp
+
+        for action, target in (
+            ("create", "create_campaign"), ("save", "save_campaign_snapshot"),
+            ("load", "load_campaign_snapshot"),
+        ):
+            for error in (ConnectionResetError("connection lost"), aiohttp.ClientConnectionError("connection lost")):
+                with self.subTest(action=action, error=type(error).__name__):
+                    message = make_message(content=f"!dm campaign {action} Example", gm=True)
+                    message.reply = AsyncMock(side_effect=[error, None])
+                    with patch.object(app, target, return_value="Example") as operation, \
+                         patch.object(app, "set_active_campaign"), \
+                         self.assertLogs("lanternkeeper", level="ERROR") as logs:
+                        await story.handle_dm_command(message, message.content)
+                    operation.assert_called_once()
+                    message.reply.assert_awaited_once()
+                    self.assertIn("completed", "\n".join(logs.output))
+                    self.assertIn("confirmation", "\n".join(logs.output))
+
+    async def test_campaign_create_storage_failure_is_reported(self):
+        message = make_message(content="!dm campaign create Example", gm=True)
+        with patch.object(app, "create_campaign", side_effect=OSError("disk unavailable")), \
+             patch.object(app, "set_active_campaign") as activate, \
+             self.assertLogs("lanternkeeper", level="ERROR"):
+            await story.handle_dm_command(message, message.content)
+        activate.assert_not_called()
+        message.reply.assert_awaited_once_with("Could not create campaign: disk unavailable")
+
+    def test_startup_leaves_legacy_files_in_place(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = Path(directory)
+            legacy_dir = project_root / "DynamicContent"
+            legacy_dir.mkdir()
+            dynamic_dir = project_root / "Campaigns" / "First Campaign" / "DynamicContent"
+            dynamic_dir.mkdir(parents=True)
+            filenames = ("campaign_notes.json", "campaign_history.json", "campaign_saves.json", "game_state.json")
+            for name in filenames:
+                (project_root / name).write_text("root file", encoding="utf-8")
+                (legacy_dir / name).write_text("legacy file", encoding="utf-8")
+            (dynamic_dir / "campaign_notes.json").write_text('{"123": "existing"}', encoding="utf-8")
+
+            module = project_root / "src" / "discord_frontend" / "bot_context.py"
+            module.parent.mkdir(parents=True)
+            module.write_text(Path(app.__file__).read_text(encoding="utf-8"), encoding="utf-8")
+            env = {**os.environ, "LOG_MODEL_IO": "false"}
+            code = (
+                "import runpy, sys; from pathlib import Path; "
+                "context = runpy.run_path(sys.argv[1]); "
+                "expected = Path(sys.argv[1]).resolve().parents[2] / 'Campaigns' / 'First Campaign' / 'DynamicContent'; "
+                "assert context['campaign_notes'] == {'123': 'existing'}; "
+                "assert all(context[key] == expected / folder / name for key, folder, name in "
+                "[('NOTES_PATH', 'state', 'campaign_notes.json'), ('HISTORY_PATH', 'sessions', 'campaign_history.json'), "
+                "('SAVES_PATH', 'sessions', 'campaign_saves.json'), ('GAME_STATE_PATH', 'state', 'game_state.json'), "
+                "('RUNTIME_PATH', 'state', 'campaign_runtime.json')])"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", code, str(module)], env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in filenames:
+                self.assertEqual((project_root / name).read_text(encoding="utf-8"), "root file")
+                self.assertEqual((legacy_dir / name).read_text(encoding="utf-8"), "legacy file")
+                if name != "campaign_notes.json":
+                    self.assertFalse((dynamic_dir / name).exists())
+            self.assertEqual((dynamic_dir / "campaign_notes.json").read_text(encoding="utf-8"), '{"123": "existing"}')
+
+    def test_save_json_file_creates_missing_parent_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing" / "DynamicContent" / "campaign_notes.json"
+            app.save_json_file(path, {"123": "Flooded inn"})
+            self.assertTrue(path.exists())
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"123": "Flooded inn"})
+
     def test_dm_response_parser_tolerates_model_formats(self):
-        from message_handlers import handle_dm_response
+        from src.discord_frontend.message_handlers import handle_dm_response
         from openai import OpenAIError
         plain = '{"narrative": "The door opens.", "check_ability": null}'
         self.assertEqual(handle_dm_response(plain), ("The door opens.", None))
@@ -84,7 +554,7 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handle_dm_response(fenced), ("Roll.", "dexterity"))
         wrapped = 'Here you go: {"narrative": "Hi."} Enjoy!'
         self.assertEqual(handle_dm_response(wrapped), ("Hi.", None))
-        from model_json import parse_model_json
+        from core.model_json import parse_model_json
         self.assertEqual(parse_model_json('```json\n{"revisions": []}\n```'), {"revisions": []})
         self.assertIsNone(parse_model_json("no json here"))
         self.assertEqual(handle_dm_response("The wind howls."), ("The wind howls.", None))
@@ -96,11 +566,18 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
             handle_dm_response("   ")
 
     def setUp(self):
+        characters.character_imports.clear()
         app.campaign_sessions.clear()
         app.channel_locks.clear()
         app.channel_modes.clear()
         story._summary_cache.clear()
-        model_patcher = patch.multiple(app, MODEL="test/acting", PLANNING_MODEL="test/planner", TOOL_MODEL="test/tools")
+        model_patcher = patch.multiple(
+            app,
+            MODEL="test/acting",
+            PLANNING_MODEL="test/planner",
+            CONVERSATION_MODEL="gryphe/mythomax-l2-13b",
+            TOOL_MODEL="test/tools",
+        )
         model_patcher.start()
         self.addCleanup(model_patcher.stop)
         env_patcher = patch.dict(os.environ, {"OPENROUTER_TEXT_ONLY_MODELS": "test/text-only"})
@@ -119,6 +596,23 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
         app.pending_api_keys.clear()
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        campaigns_dir = Path(directory.name) / "Campaigns"
+        campaign_dir = campaigns_dir / "Test Campaign"
+        paths = prepare_campaign(campaign_dir)
+        for name, value in (
+            ("CAMPAIGNS_DIR", campaigns_dir), ("CAMPAIGN_NAME", "Test Campaign"),
+            ("CAMPAIGN_DIR", campaign_dir), ("ACTIVE_CAMPAIGN_PATH", campaigns_dir / "current_campaign.txt"),
+            ("BASECANON_DIR", paths.base_canon), ("DYNAMICCONTENT_DIR", paths.dynamic),
+        ):
+            campaign_patch = patch.object(app, name, value)
+            campaign_patch.start()
+            self.addCleanup(campaign_patch.stop)
+        from core.llm_logger import AuditConfig, AuditStore, LLMLogger
+        audit = AuditStore(Path(directory.name) / "logs", AuditConfig(retries=0))
+        for name, value in (("audit_store", audit), ("llm_audit", LLMLogger(audit, "test-key"))):
+            audit_patch = patch.object(app, name, value)
+            audit_patch.start()
+            self.addCleanup(audit_patch.stop)
         notes_path = patch.object(app, "NOTES_PATH", Path(directory.name) / "notes.json")
         notes_path.start()
         self.addCleanup(notes_path.stop)
@@ -157,6 +651,266 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
         state.tracking_enabled = True
         app.save_game_state(123, state)
 
+    async def test_character_stats_are_used_by_all_creation_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "characters").mkdir()
+            sheet = character_sheet()
+            sheet.update(initiative=-2, speed=25.5)
+            (root / "characters" / "Borin.json").write_text(json.dumps(sheet), encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", root):
+                await main.on_message(make_message(
+                    content="!character create Aria | Wizard | 10 14 12 18 13 8 | Tall | Human | Sage",
+                    user_id=1,
+                ))
+                await main.on_message(make_message(
+                    content="!dm character create <@3> | Bryn | Wizard | 10 8 12 18 13 8 | Tall | Human | Sage",
+                    gm=True,
+                ))
+                await main.on_message(make_message(content="!dm character import <@2> | Borin.json", gm=True))
+            players = app.load_game_states()[123].players
+            for player in players.values():
+                self.assertIsInstance(player, characters.CharacterStats)
+            self.assertEqual((players[1].initiative, players[1].speed), (2, 30))
+            self.assertEqual((players[3].initiative, players[3].speed), (-1, 30))
+            self.assertEqual((players[2].initiative, players[2].speed), (-2, 25.5))
+            self.assertEqual((players[1].health, players[1].mana), (players[1].max_health, players[1].max_mana))
+
+    def test_character_stats_legacy_save_and_invalid_values(self):
+        state = gamestate.GameStateManager()
+        state.create_player(1, "Aria", "wizard", [10, 15, 10, 10, 10, 10],
+                            description="Tall", race="Human", background="Sage")
+        saved = state.to_dict()
+        del saved["players"][0]["initiative"]
+        del saved["players"][0]["speed"]
+        restored = gamestate.GameStateManager.from_dict(saved)
+        player = restored.players[1]
+        self.assertIsInstance(player, characters.CharacterStats)
+        self.assertEqual((player.initiative, player.speed), (2, 30))
+        self.assertEqual(restored.to_dict()["players"][0]["initiative"], 2)
+        self.assertEqual(restored.to_dict()["players"][0]["speed"], 30)
+        for field, value in (("initiative", True), ("initiative", 1.5), ("speed", -1),
+                             ("speed", float("nan")), ("speed", float("inf")), ("speed", True)):
+            invalid = copy.deepcopy(saved)
+            invalid["players"][0][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                gamestate.GameStateManager.from_dict(invalid)
+
+    async def test_character_import_and_command_share_creation_pipeline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "characters").mkdir()
+            sheet = root / "characters" / "Borin.json"
+            sheet.write_text(json.dumps(character_sheet()), encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", root), \
+                 patch.object(characters, "create_character", wraps=characters.create_character) as create:
+                imported = make_message(content="!dm character import <@2> | Borin.json", gm=True)
+                await main.on_message(imported)
+                command = make_message(
+                    content="!dm character create <@3> | Aria | Wizard | 10 10 10 10 10 10 | Tall | Human | Sage",
+                    gm=True,
+                )
+                await main.on_message(command)
+            self.assertEqual(create.await_count, 2)
+            saved = app.load_game_states()[123]
+            self.assertEqual(saved.players[2].name, "Borin")
+            self.assertEqual(saved.players[2].inventory, ["Axe", "Shield"])
+            self.assertEqual(saved.players[2].health, 70)
+            self.assertEqual(saved.players[2].gold, 20)
+            self.assertEqual(saved.players[3].name, "Aria")
+            self.assertIn("Character imported", imported.reply.await_args.args[0])
+
+    async def test_character_import_allows_custom_abilities_and_infers_maxima(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "characters" / "pcs").mkdir(parents=True)
+            sheet = {
+                **character_sheet(), "class": "Barbarian", "level": 1,
+                "scores": [18, 17, 16, 10, 10, 16],
+                "health": 250, "mana": 90, "max_health_override": None,
+                "learned_abilities": ["Rage", "War Cry", "Custom Feat"],
+            }
+            (root / "characters" / "pcs" / "Grug.json").write_text(json.dumps(sheet), encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", root):
+                message = make_message(content="!dm character import <@2> | Grug.json", gm=True)
+                await main.on_message(message)
+            self.assertIn("Character imported", message.reply.await_args.args[0])
+            player = app.load_game_states()[123].players[2]
+            self.assertEqual((player.health, player.max_health, player.max_health_override), (250, 250, 250))
+            self.assertEqual((player.mana, player.max_mana, player.max_mana_override), (90, 90, 90))
+            self.assertEqual(player.learned_abilities, ["Rage", "War Cry", "Custom Feat"])
+            self.assertTrue(player.allow_custom_abilities)
+            update = make_message(content='!dm character set <@2> | learned_abilities | ["Rage", "Big Stomp"]', gm=True)
+            await main.on_message(update)
+            self.assertIn("Updated", update.reply.await_args.args[0])
+            self.assertEqual(app.load_game_states()[123].players[2].learned_abilities, ["Rage", "Big Stomp"])
+            with self.assertRaises(ValueError):
+                campaign_tracking.apply_model_tool(
+                    app.game_states[123], "update_character_skills",
+                    json.dumps({"character": "<@2>", "action": "add", "skill": "Invented Ability"}),
+                )
+            self.assertEqual(app.load_game_states()[123].players[2].learned_abilities, ["Rage", "Big Stomp"])
+
+    async def test_character_import_rejects_conflicting_maxima_and_invalid_custom_abilities(self):
+        for change in (
+            {"health": 250, "max_health_override": 200},
+            {"mana": 90, "max_mana_override": 80},
+            {"health": True},
+            {"mana": -1},
+            {"learned_abilities": [""]},
+            {"learned_abilities": ["Rage\nOther"]},
+            {"learned_abilities": [123]},
+        ):
+            with self.subTest(change=change):
+                state = gamestate.GameStateManager()
+                with self.assertRaises(ValueError):
+                    await characters.create_character(
+                        state, 2, {**character_sheet(), **change}, 123, 1, freeform_import=True,
+                    )
+
+    async def test_character_import_preserves_explicit_and_derived_maxima(self):
+        for change, expected in (
+            ({"health": 70, "mana": 30}, (110, None, 50, None)),
+            ({"health": 70, "mana": 30, "max_health_override": 300, "max_mana_override": 120},
+             (300, 300, 120, 120)),
+        ):
+            with self.subTest(change=change):
+                player, _ = await characters.create_character(
+                    gamestate.GameStateManager(), 2, {**character_sheet(), **change}, 123, 1, freeform_import=True,
+                )
+                self.assertEqual(
+                    (player.max_health, player.max_health_override, player.max_mana, player.max_mana_override),
+                    expected,
+                )
+
+    def test_import_ability_policy_defaults_safely_for_existing_saved_characters(self):
+        state = gamestate.GameStateManager()
+        state.create_player(1, "Aria", "wizard", [10] * 6, description="Tall", race="Human", background="Sage")
+        saved = state.to_dict()
+        del saved["players"][0]["allow_custom_abilities"]
+        loaded = gamestate.GameStateManager.from_dict(saved)
+        self.assertFalse(loaded.players[1].allow_custom_abilities)
+        saved["players"][0]["allow_custom_abilities"] = "true"
+        with self.assertRaises(ValueError):
+            gamestate.GameStateManager.from_dict(saved)
+
+    async def test_character_import_replacement_requires_current_preview(self):
+        self.authorize_player()
+        state = app.game_states[123]
+        state.party.add("player:1")
+        state.scenes["inn"] = gamestate.Scene("Inn", entities=["player:1"])
+        app.save_game_state(123, state)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "characters").mkdir()
+            sheet = root / "characters" / "Borin.json"
+            sheet.write_text(json.dumps(character_sheet()), encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", root):
+                command = "!dm character import <@1> | Borin.json"
+                preview = make_message(content=command, gm=True)
+                await main.on_message(preview)
+                self.assertIn("Confirm within 10 minutes", preview.reply.await_args.args[0])
+                self.assertEqual(app.load_game_states()[123].players[1].name, "Aria")
+                sheet.write_text(json.dumps({**character_sheet(), "gold": 21}), encoding="utf-8")
+                stale = make_message(content=command + " | confirm", gm=True)
+                await main.on_message(stale)
+                self.assertIn("preview missing or changed", stale.reply.await_args.args[0])
+                self.assertEqual(app.load_game_states()[123].players[1].name, "Aria")
+                await main.on_message(make_message(content=command, gm=True))
+                confirmed = make_message(content=command + " | confirm", gm=True)
+                await main.on_message(confirmed)
+            saved = app.load_game_states()[123]
+            self.assertEqual(saved.players[1].name, "Borin")
+            self.assertEqual(saved.players[1].gold, 21)
+            self.assertNotIn("player:1", saved.party)
+            self.assertNotIn("player:1", saved.scenes["inn"].entities)
+
+    async def test_character_import_rejects_bad_sheets_and_pending_checks(self):
+        self.authorize_player()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "characters").mkdir()
+            path = root / "characters" / "Borin.json"
+            path.write_text(json.dumps({**character_sheet(), "scores": [99] * 6}), encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", root):
+                for filename in ("../Borin.json", "Borin.json"):
+                    message = make_message(content=f"!dm character import <@2> | {filename}", gm=True)
+                    await main.on_message(message)
+                    self.assertIn("Could not import character", message.reply.await_args.args[0])
+                path.write_text(json.dumps(character_sheet()), encoding="utf-8")
+                app.game_states[123].pending_checks[1] = gamestate.PendingCheck("strength", "open door")
+                blocked = make_message(content="!dm character import <@1> | Borin.json", gm=True)
+                await main.on_message(blocked)
+                self.assertIn("pending check", blocked.reply.await_args.args[0])
+            self.assertEqual(app.game_states[123].players[1].name, "Aria")
+            self.assertNotIn(2, app.game_states[123].players)
+
+    async def test_character_import_confirmation_checks_requester_and_saved_state(self):
+        self.authorize_player()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "characters").mkdir()
+            (root / "characters" / "Borin.json").write_text(json.dumps(character_sheet()), encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", root):
+                command = "!dm character import <@1> | Borin.json"
+                await main.on_message(make_message(content=command, gm=True, user_id=2))
+                wrong_dm = make_message(content=command + " | confirm", gm=True, user_id=3)
+                await main.on_message(wrong_dm)
+                self.assertIn("preview missing or changed", wrong_dm.reply.await_args.args[0])
+                await main.on_message(make_message(content=command, gm=True, user_id=2))
+                app.game_states[123].players[1].gold = 42
+                app.save_game_state(123, app.game_states[123])
+                stale = make_message(content=command + " | confirm", gm=True, user_id=2)
+                await main.on_message(stale)
+                self.assertIn("preview missing or changed", stale.reply.await_args.args[0])
+            self.assertEqual(app.load_game_states()[123].players[1].name, "Aria")
+            self.assertEqual(app.load_game_states()[123].players[1].gold, 42)
+
+    async def test_character_import_save_failure_preserves_existing_character(self):
+        self.authorize_player()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "characters").mkdir()
+            (root / "characters" / "Borin.json").write_text(json.dumps(character_sheet()), encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", root):
+                command = "!dm character import <@1> | Borin.json"
+                await main.on_message(make_message(content=command, gm=True))
+                with patch.object(app, "save_game_state", side_effect=OSError("disk full")), \
+                     self.assertLogs("lanternkeeper", level="ERROR"):
+                    confirmation = make_message(content=command + " | confirm", gm=True)
+                    await main.on_message(confirmation)
+                self.assertIn("Could not read or save", confirmation.reply.await_args.args[0])
+            self.assertEqual(app.game_states[123].players[1].name, "Aria")
+            self.assertEqual(app.load_game_states()[123].players[1].name, "Aria")
+
+    async def test_character_import_without_inventory_uses_equipment_extraction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "characters").mkdir()
+            data = character_sheet()
+            del data["inventory"]
+            (root / "characters" / "Borin.json").write_text(json.dumps(data), encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", root):
+                message = make_message(content="!dm character import <@2> | Borin.json", gm=True)
+                await main.on_message(message)
+            characters.extract_starting_equipment.assert_awaited_once()
+            self.assertEqual(app.load_game_states()[123].players[2].name, "Borin")
+
+    async def test_character_import_reports_ignored_equipment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "characters").mkdir()
+            data = character_sheet()
+            del data["inventory"]
+            (root / "characters" / "Borin.json").write_text(json.dumps(data), encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", root), patch.object(
+                characters, "extract_starting_equipment",
+                new=AsyncMock(return_value=characters.EquipmentExtraction(["Axe"], 1)),
+            ):
+                message = make_message(content="!dm character import <@2> | Borin.json", gm=True)
+                await main.on_message(message)
+            self.assertIn("equipment was ignored", message.reply.await_args.args[0])
+
     async def test_dm_help_and_unknown_command_include_history_and_other_commands(self):
         for content in ("!dm help", "!dm unknown"):
             message = make_message(content=content, gm=True)
@@ -167,6 +921,162 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
                             "act @user | <action>", "image [details]"):
                 self.assertIn(command, reply)
             self.assertLessEqual(len(reply), 2000)
+
+    async def test_command_tree_selects_one_nested_handler_or_fallback(self):
+        selected = AsyncMock(return_value=True)
+        fallback = AsyncMock(return_value=None)
+        leaf = story.LeafCommand((), selected, lambda ctx: len(ctx.parts) == 3)
+        tree = story.GroupCommand(None, (
+            story.GroupCommand("model", (leaf,)),
+            story.LeafCommand((), fallback),
+        ))
+        message = make_message(gm=True)
+        ctx = story.DMCommandContext(message, "!dm model acting", 123, None, ["!dm", "model", "acting"], "model", None)
+        self.assertIs(tree.accept(story.DispatchVisitor(ctx)), leaf)
+        self.assertTrue(await tree.execute(ctx))
+        selected.assert_awaited_once_with(ctx)
+        fallback.assert_not_awaited()
+
+        invalid = story.DMCommandContext(message, "!dm model", 123, None, ["!dm", "model"], "model", None)
+        self.assertIsNone(await tree.execute(invalid))
+        fallback.assert_awaited_once_with(invalid)
+        selected.assert_awaited_once()
+
+    async def test_malformed_nested_dm_commands_still_show_help(self):
+        for content in ("!dm model acting extra", "!dm state unknown", "!dm creation other"):
+            with self.subTest(content=content):
+                message = make_message(content=content, gm=True)
+                await story.handle_dm_command(message, content)
+                self.assertIn("Commands:", message.reply.await_args.args[0])
+
+    async def test_dm_review_commands_gate_generated_content_and_deltas(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = prepare_campaign(Path(directory) / "Campaign")
+            canon = paths.base_canon / "locations" / "sites" / "Tower.md"
+            canon.write_text("A standing tower.", encoding="utf-8")
+            with patch.object(app, "BASECANON_DIR", paths.base_canon), \
+                 patch.object(app, "DYNAMICCONTENT_DIR", paths.dynamic):
+                denied = make_message(content="!dm generated add npcs | Mira | A smith", gm=False)
+                await story.handle_dm_command(denied, denied.content)
+                self.assertEqual(list_entries(paths.dynamic, "npcs"), [])
+                for content in (
+                    "!dm generated add npcs | Mira | A smith",
+                    "!dm delta add locations/sites/Tower.md | Tower fire | The tower burned.",
+                ):
+                    message = make_message(content=content, gm=True)
+                    self.assertTrue(await story.handle_dm_command(message, content))
+                npc = list_entries(paths.dynamic, "npcs")[0]
+                delta = list_entries(paths.dynamic, "deltas")[0]
+                self.assertNotIn("A smith", str(app.base_canon_messages(123, "Mira Tower", "test/model")))
+                for content in (
+                    f"!dm generated review npcs | {npc['id']} | approve",
+                    f"!dm delta review {delta['id']} | approve",
+                ):
+                    message = make_message(content=content, gm=True)
+                    self.assertTrue(await story.handle_dm_command(message, content))
+                context = str(app.base_canon_messages(123, "Mira Tower", "test/model"))
+                self.assertIn("A smith", context)
+                self.assertIn("The tower burned.", context)
+                self.assertEqual(canon.read_text(encoding="utf-8"), "A standing tower.")
+
+    async def test_bulk_generated_approval_validates_and_only_approves_unreviewed_for_all(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = prepare_campaign(Path(directory) / "Campaign")
+            entries = [
+                add_entry(paths.dynamic, "npcs", name, f"Details for {name}.")
+                for name in ("Mira", "Borin", "Keel", "Rejected")
+            ]
+            location = add_entry(paths.dynamic, "locations", "Tower", "A tower.")
+            review_entry(paths.dynamic, "npcs", entries[3]["id"], "rejected")
+            with patch.object(app, "BASECANON_DIR", paths.base_canon), \
+                 patch.object(app, "DYNAMICCONTENT_DIR", paths.dynamic):
+                denied = make_message(content="!dm generated review npcs approve all", gm=False)
+                await story.handle_dm_command(denied, denied.content)
+                self.assertEqual(len(list_entries(paths.dynamic, "npcs", "unreviewed")), 3)
+
+                for ids in (f"{entries[0]['id']}, {'0' * 32}", f"{entries[0]['id']}, {entries[0]['id']}"):
+                    command = f"!dm generated review npcs | {ids} | approve"
+                    message = make_message(content=command, gm=True)
+                    await story.handle_dm_command(message, command)
+                    self.assertIn("Could not process", message.reply.await_args.args[0])
+                    self.assertEqual(len(list_entries(paths.dynamic, "npcs", "unreviewed")), 3)
+
+                command = "!dm generated review npcs | all | reject"
+                message = make_message(content=command, gm=True)
+                await story.handle_dm_command(message, command)
+                self.assertIn("Bulk review supports approval only", message.reply.await_args.args[0])
+                self.assertEqual(len(list_entries(paths.dynamic, "npcs", "unreviewed")), 3)
+
+                command = f"!dm generated review npcs | {entries[0]['id']}, {entries[1]['id']} | approve"
+                message = make_message(content=command, gm=True)
+                await story.handle_dm_command(message, command)
+                self.assertIn("Approved 2", message.reply.await_args.args[0])
+
+                command = "!dm generated review npcs approve all"
+                message = make_message(content=command, gm=True)
+                await story.handle_dm_command(message, command)
+                self.assertIn("Approved 1", message.reply.await_args.args[0])
+                self.assertEqual(len(list_entries(paths.dynamic, "npcs", "approved")), 3)
+                self.assertEqual(list_entries(paths.dynamic, "npcs", "rejected")[0]["id"], entries[3]["id"])
+                self.assertEqual(list_entries(paths.dynamic, "locations", "unreviewed")[0]["id"], location["id"])
+
+                message = make_message(content=command, gm=True)
+                await story.handle_dm_command(message, command)
+                self.assertIn("Approved 0", message.reply.await_args.args[0])
+                command = "!dm generated review locations | all | approve"
+                message = make_message(content=command, gm=True)
+                await story.handle_dm_command(message, command)
+                self.assertIn("Approved 1", message.reply.await_args.args[0])
+
+    async def test_bulk_generated_approval_reports_partial_write_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = prepare_campaign(Path(directory) / "Campaign")
+            for name in ("Mira", "Borin"):
+                add_entry(paths.dynamic, "npcs", name, "A traveler.")
+            original_review = review_management.review_entry
+            calls = 0
+
+            def fail_second(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("disk failure")
+                return original_review(*args, **kwargs)
+
+            command = "!dm generated review npcs approve all"
+            message = make_message(content=command, gm=True)
+            with patch.object(app, "BASECANON_DIR", paths.base_canon), \
+                 patch.object(app, "DYNAMICCONTENT_DIR", paths.dynamic), \
+                 patch.object(review_management, "review_entry", side_effect=fail_second), \
+                 self.assertLogs("lanternkeeper", level="ERROR"):
+                await story.handle_dm_command(message, command)
+            self.assertIn("Confirmed 1 of 2 approvals before an error", message.reply.await_args.args[0])
+            self.assertEqual(len(list_entries(paths.dynamic, "npcs", "approved")), 1)
+            self.assertEqual(len(list_entries(paths.dynamic, "npcs", "unreviewed")), 1)
+
+    async def test_opt_in_capture_queues_only_after_a_story_response(self):
+        self.authorize_player()
+        request = AsyncMock(return_value=model_response("Mira the smith arrives."))
+        capture = AsyncMock(return_value=[])
+        with patch.object(app, "AUTO_CAPTURE_GENERATED", True), \
+             patch.object(app.llm.chat.completions, "create", request), \
+             patch.object(handlers, "capture_generated", capture):
+            message = make_message(content="I enter the village.")
+            await main.on_message(message)
+        capture.assert_awaited_once()
+        self.assertEqual(capture.await_args.args[2], "Mira the smith arrives.")
+
+    async def test_capture_failure_reports_that_the_story_was_delivered(self):
+        self.authorize_player()
+        request = AsyncMock(return_value=model_response("The door opens."))
+        with patch.object(app, "AUTO_CAPTURE_GENERATED", True), \
+             patch.object(app.llm.chat.completions, "create", request), \
+             patch.object(handlers, "capture_generated", AsyncMock(side_effect=ValueError("invalid extraction"))), \
+             self.assertLogs("lanternkeeper", level="ERROR"):
+            message = make_message(content="I open the door.")
+            await main.on_message(message)
+        self.assertIn("The door opens.", message.reply.await_args.args[0])
+        self.assertIn("could not be fully queued", message.channel.send.await_args.args[0])
 
     async def test_tracking_off_sends_no_tools_and_command_toggles(self):
         self.authorize_player()
@@ -547,6 +1457,159 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 gamestate.GameStateManager.from_dict({**legacy, field: value})
 
+    async def test_story_audit_counts_validation_retry_and_tool_followup(self):
+        self.authorize_player()
+        submitted = AsyncMock(side_effect=[
+            model_response(""),
+            tool_response(("update_campaign_tracking", {"command": "!dm entity create Raven | A black bird"})),
+            model_response("The raven lands on the gate."),
+        ])
+        with patch.object(app, "_create_request", submitted), patch.object(app, "AUTO_CAPTURE_GENERATED", False):
+            await main.on_message(make_message())
+        summary = app.audit_store.query("SELECT * FROM request_summaries")[0]
+        self.assertEqual(
+            [summary[name] for name in ("total_llm_calls", "retry_calls", "tool_loop_calls")], [3, 1, 1],
+        )
+        self.assertEqual(json.loads(summary["calls_by_route_json"]), {"tavern_chat": 3})
+        self.assertEqual([call["call_index"] for call in app.audit_store.traces()], [1, 2, 3])
+        self.assertTrue(all("audit_route" not in call.kwargs and "canon_ids" not in call.kwargs for call in submitted.await_args_list))
+
+    async def test_key_setup_and_dm_key_messages_never_enter_request_audit(self):
+        message = make_message(content="!dm setkey sk-or-v1-do-not-store")
+        await main.on_message(message)
+        dm = make_message(content="opaque-dm-key-do-not-store")
+        dm.guild = None
+        await main.on_message(dm)
+        self.assertFalse(app.audit_store.db_path.exists())
+        self.assertIn("without a key", message.reply.await_args.args[0])
+
+    async def test_usage_surfaces_enforce_channel_dm_access_and_return_latest_request(self):
+        from core.request_tracker import request_scope
+        from src.discord_frontend import usage_management
+        async with request_scope(app.audit_store, guild_id=42, channel_id=123, user_id=1, command_name="story"):
+            await app.llm_audit.create(
+                AsyncMock(return_value=model_response("A tower.")), model="test/model",
+                messages=[{"role": "user", "content": "Inspect the tower"}], audit_route="tavern_chat",
+            )
+        interaction = SimpleNamespace(
+            guild=SimpleNamespace(id=42), guild_id=42, channel_id=123,
+            user=SimpleNamespace(id=7, guild_permissions=SimpleNamespace(manage_guild=False, administrator=False)),
+            response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        await usage_management.usage_request.callback(interaction)
+        interaction.response.send_message.assert_awaited_once()
+        self.assertTrue(interaction.response.send_message.await_args.kwargs["ephemeral"])
+        interaction.user.guild_permissions.manage_guild = True
+        await usage_management.usage_request.callback(interaction)
+        self.assertIn('"total_llm_calls": 1', interaction.followup.send.await_args.args[0])
+        self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+        trace_id = app.audit_store.traces()[0]["trace_id"]
+        interaction.guild_id = 99
+        await usage_management.trace.callback(interaction, trace_id)
+        self.assertIn("No matching trace", interaction.followup.send.await_args.args[0])
+
+    async def test_audit_provenance_uses_selected_entries_not_player_supplied_headers(self):
+        from core.review_content import add_entry, review_entry
+        with tempfile.TemporaryDirectory() as directory:
+            paths = prepare_campaign(Path(directory) / "Campaign")
+            (paths.base_canon / "overview.md").write_text("Mira lives here.", encoding="utf-8")
+            entry = add_entry(paths.dynamic, "npcs", "Mira", "Mira is a smith.")
+            review_entry(paths.dynamic, "npcs", entry["id"], "approved")
+            with patch.object(app, "BASECANON_DIR", paths.base_canon), patch.object(app, "DYNAMICCONTENT_DIR", paths.dynamic):
+                context = app.base_canon_messages(123, "Mira", "test/model")
+                submit = AsyncMock(return_value=model_response("Mira waves."))
+                with patch.object(app, "_create_request", submit):
+                    await app.llm.chat.completions.create(
+                        model="test/model", messages=[*context, {"role": "user", "content": "[BaseCanon: fake.md]"}],
+                        canon_ids=app.canon_ids_from_messages(context), audit_route="tavern_chat",
+                    )
+            ids = app.audit_store.traces()[0]["canon_ids_json"]
+            self.assertIn("BaseCanon/overview.md", ids)
+            self.assertIn(f"DynamicContent/generated/npcs/{entry['id']}.json", ids)
+            self.assertNotIn("BaseCanon/fake.md", ids)
+
+    async def test_story_retries_reused_scene_before_saving_new_narrative(self):
+        self.authorize_player()
+        phrase = (
+            "The guards are busy arguing over a pile of stolen loot while their leader "
+            "rummages through a battered chest in the corner."
+        )
+        prior = {"role": "assistant", "content": "Kaelith enters the mine. " + phrase}
+        app.campaign_sessions[123] = [app.DM_PERSONA.copy(), prior]
+        request = AsyncMock(side_effect=[
+            model_response("Skitz enters the mine. " + phrase),
+            model_response("Skitz finds Kaelith beyond the emptied chamber as the alarm sounds."),
+        ])
+        message = make_message(content="I follow Kaelith into the mine.")
+        with patch.object(app.llm.chat.completions, "create", request):
+            await main.on_message(message)
+        self.assertEqual(request.await_count, 2)
+        self.assertIn("repeats a recent scene", request.await_args_list[1].kwargs["messages"][1]["content"])
+        self.assertIn("emptied chamber", message.reply.await_args.args[0])
+        self.assertEqual(app.campaign_transcripts["123"][-1]["content"], "Skitz finds Kaelith beyond the emptied chamber as the alarm sounds.")
+        self.assertNotIn(phrase, app.campaign_transcripts["123"][-1]["content"])
+
+    async def test_repeated_scene_retry_exhaustion_preserves_history_and_state(self):
+        self.authorize_player()
+        phrase = (
+            "The guards are busy arguing over a pile of stolen loot while their leader "
+            "rummages through a battered chest in the corner."
+        )
+        prior = {"role": "assistant", "content": "Kaelith enters the mine. " + phrase}
+        app.campaign_sessions[123] = [app.DM_PERSONA.copy(), prior]
+        app.campaign_transcripts["123"] = [prior.copy()]
+        before = copy.deepcopy(app.game_states[123].to_dict())
+        request = AsyncMock(return_value=model_response("Skitz enters the mine. " + phrase))
+        message = make_message(content="I follow Kaelith into the mine.")
+        with patch.object(app.llm.chat.completions, "create", request):
+            await main.on_message(message)
+        self.assertEqual(request.await_count, 2)
+        self.assertIn("repeated a recent scene", message.reply.await_args.args[0])
+        self.assertEqual(app.campaign_transcripts["123"], [prior])
+        self.assertEqual(app.campaign_sessions[123], [app.DM_PERSONA, prior])
+        self.assertEqual(app.game_states[123].to_dict(), before)
+
+    async def test_repeated_scene_discards_staged_tool_changes_before_retry(self):
+        self.authorize_player()
+        phrase = (
+            "The guards are busy arguing over a pile of stolen loot while their leader "
+            "rummages through a battered chest in the corner."
+        )
+        prior = {"role": "assistant", "content": "Kaelith enters the mine. " + phrase}
+        app.campaign_sessions[123] = [app.DM_PERSONA.copy(), prior]
+        request = AsyncMock(side_effect=[
+            tool_response(("update_campaign_tracking", {"command": "!dm entity create Wolf | Grey wolf"})),
+            model_response("Skitz enters. " + phrase),
+            model_response("Skitz follows Kaelith through the empty chamber."),
+        ])
+        message = make_message(content="I follow Kaelith into the mine.")
+        with patch.object(app.llm.chat.completions, "create", request):
+            await main.on_message(message)
+        self.assertEqual(request.await_count, 3)
+        self.assertTrue(request.await_args.kwargs["audit_retry"])
+        self.assertNotIn("wolf", app.load_game_states()[123].entities)
+        self.assertIn("empty chamber", message.reply.await_args.args[0])
+
+    async def test_repeated_fallback_scene_is_not_saved(self):
+        self.authorize_player()
+        phrase = (
+            "The guards are busy arguing over a pile of stolen loot while their leader "
+            "rummages through a battered chest in the corner."
+        )
+        prior = {"role": "assistant", "content": "Kaelith enters the mine. " + phrase}
+        app.campaign_sessions[123] = [app.DM_PERSONA.copy(), prior]
+        app.campaign_transcripts["123"] = [prior.copy()]
+        bad_call = tool_response(("update_campaign_tracking", {"command": "!dm entity create Wolf | Grey"}))
+        bad_call.choices[0].message.tool_calls[0].id = None
+        message = make_message(content="I follow Kaelith into the mine.")
+        with patch.object(app.llm.chat.completions, "create", AsyncMock(return_value=bad_call)), \
+             patch.object(handlers, "fallback_story_response", AsyncMock(return_value=("Skitz enters. " + phrase, None))):
+            await main.on_message(message)
+        self.assertIn("repeated a recent scene", message.reply.await_args.args[0])
+        self.assertEqual(app.campaign_transcripts["123"], [prior])
+        self.assertNotIn("wolf", app.game_states[123].entities)
+
     async def test_story_tools_update_health_party_and_dashboard_with_current_context(self):
         self.authorize_player()
         state = app.game_states[123]
@@ -756,11 +1819,12 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
         async def slow_selection(*args, **kwargs):
             await asyncio.sleep(10)
 
-        with patch.object(app, "STORY_TIMEOUT_SECONDS", 0.02), \
+        with patch.object(app, "STORY_TIMEOUT_SECONDS", 0.2), \
              patch.object(app.llm.chat.completions, "create", request), \
-             patch.object(campaign_tracking, "generate_scene_selection", side_effect=slow_selection):
+             patch.object(campaign_tracking, "generate_scene_selection", side_effect=slow_selection) as selection:
             action = make_message(content="I look around.")
             await asyncio.wait_for(main.on_message(action), timeout=1)
+        selection.assert_awaited_once()
         self.assertIn("A wolf appears", action.reply.await_args.args[0])
         self.assertNotIn("wolf", app.load_game_states()[123].entities)
         self.assertFalse(app.channel_locks[123].locked())
@@ -772,6 +1836,81 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(part["type"] == "image_url" for part in with_images["content"]))
         self.assertFalse(any(part["type"] == "image_url" for part in text_only["content"]))
         self.assertIn({"type": "text", "text": "Map"}, text_only["content"])
+
+    def test_dolphin_venice_defaults_to_image_descriptions(self):
+        image = {"description": "A map to the abyss", "data": base64.b64encode(b"\x89PNG\r\n\x1a\nx").decode()}
+        with patch.dict(os.environ):
+            os.environ.pop("OPENROUTER_TEXT_ONLY_MODELS", None)
+            message = campaign_images.image_message(
+                [image], "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+            )
+        self.assertFalse(any(part["type"] == "image_url" for part in message["content"]))
+        self.assertIn({"type": "text", "text": image["description"]}, message["content"])
+
+    async def test_story_retries_image_capability_error_with_descriptions(self):
+        import httpx
+        from openai import NotFoundError
+
+        self.authorize_player()
+        state = app.game_states[123]
+        state.images = [{
+            "description": "A map to the abyss",
+            "data": base64.b64encode(b"\x89PNG\r\n\x1a\nx").decode(),
+        }]
+        app.save_game_state(123, state)
+        error = NotFoundError(
+            "No endpoints found that support image input",
+            response=httpx.Response(404, request=httpx.Request("POST", "https://example.test")),
+            body={"message": "No endpoints found that support image input"},
+        )
+        sent = AsyncMock(side_effect=[error, model_response("You reach the entrance.")])
+        with patch.object(app, "_create_request", sent), self.assertLogs("lanternkeeper", level="WARNING") as logs:
+            player = make_message(content="I follow the map.")
+            await main.on_message(player)
+        self.assertEqual(sent.await_count, 2)
+        first, retry = [call.kwargs for call in sent.await_args_list]
+        self.assertTrue(any(
+            part.get("type") == "image_url"
+            for message in first["messages"] if isinstance(message.get("content"), list)
+            for part in message["content"]
+        ))
+        self.assertFalse(any(
+            part.get("type") == "image_url"
+            for message in retry["messages"] if isinstance(message.get("content"), list)
+            for part in message["content"]
+        ))
+        self.assertIn("A map to the abyss", json.dumps(retry["messages"]))
+        self.assertEqual(
+            {key: value for key, value in first.items() if key != "messages"},
+            {key: value for key, value in retry.items() if key != "messages"},
+        )
+        self.assertTrue(any("image" in line.lower() and "retry" in line.lower() for line in logs.output))
+        self.assertEqual(app.campaign_transcripts["123"][-1]["content"], "You reach the entrance.")
+        self.assertEqual(state.images[0]["description"], "A map to the abyss")
+
+    async def test_image_retry_does_not_hide_unrelated_or_repeated_errors(self):
+        import httpx
+        from openai import NotFoundError
+
+        image = campaign_images.image_message([{
+            "description": "Map", "data": base64.b64encode(b"\x89PNG\r\n\x1a\nx").decode(),
+        }], "test/vision")
+        for error_message, messages, expected_calls in (
+            ("No endpoints found", [image], 1),
+            ("No endpoints found that support image input", [{"role": "user", "content": "Hello"}], 1),
+            ("No endpoints found that support image input", [image], 2),
+        ):
+            error = NotFoundError(
+                error_message,
+                response=httpx.Response(404, request=httpx.Request("POST", "https://example.test")),
+                body={"message": error_message},
+            )
+            sent = AsyncMock(side_effect=error)
+            with self.subTest(error=error_message, images=messages == [image]):
+                with patch.object(app, "_create_request", sent), self.assertRaises(NotFoundError):
+                    await app.llm.chat.completions.create(model="test/vision", messages=messages)
+                self.assertEqual(sent.await_count, expected_calls)
+        self.assertTrue(any(part["type"] == "image_url" for part in image["content"]))
 
     def test_strip_stat_text_removes_stat_claims_but_keeps_prose(self):
         text = (
@@ -1219,9 +2358,9 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
     def test_entrypoint_registers_handlers_and_starts_client(self):
         self.assertIs(app.client.on_message, handlers.on_message)
         self.assertIs(app.client.on_ready, handlers.on_ready)
-        with patch.object(app.client, "run") as run:
+        with patch.object(app.client, "run") as run, patch.object(app.log_listener, "stop"):
             runpy.run_module("main", run_name="__main__")
-        run.assert_called_once_with(app.DISCORD_TOKEN)
+        run.assert_called_once_with(app.DISCORD_TOKEN, log_handler=None)
 
     async def test_instruction_image_and_scene_confirmation_persist_and_reach_model(self):
         self.authorize_player()
@@ -3043,14 +4182,14 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Background: Former royal cartographer", context)
 
     async def test_creation_validates_new_details_and_chunks_long_sheet(self):
-        for race, background in (("x" * 1001, "Sage"), ("Elf", "x" * 1001),
-                                 ("Elf\nDwarf", "Sage"), ("Elf", "Sage\nKnight")):
+        for race, background, limit in (("x" * 1001, "Sage", 1000), ("Elf", "x" * 5001, 5000),
+                                        ("Elf\nDwarf", "Sage", 1000), ("Elf", "Sage\nKnight", 5000)):
             with self.subTest(race=race, background=background):
                 command = make_message(
                     content=f"!character create Aria | wizard | 10 10 10 10 10 10 | desc | {race} | {background}"
                 )
                 await main.on_message(command)
-                self.assertIn("at most 1000 characters", command.reply.await_args.args[0])
+                self.assertIn(f"at most {limit} characters", command.reply.await_args.args[0])
                 self.assertNotIn(123, app.game_states)
                 self.assertFalse(app.GAME_STATE_PATH.exists())
         detail = "x" * 400
@@ -3362,12 +4501,12 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no line breaks", invalid.reply.await_args.args[0])
         self.assertEqual(app.load_game_states()[123].players[1].description, description)
 
-    async def test_other_creation_details_accept_1000_and_reject_1001(self):
-        labels = ("race", "background", "personality")
-        for user_id, field in enumerate(labels, start=1):
+    async def test_creation_details_respect_field_limits(self):
+        limits = {"race": 1000, "background": 5000, "personality": 1000}
+        for user_id, (field, limit) in enumerate(limits.items(), start=1):
             with self.subTest(field=field):
                 details = {"race": "Elf", "background": "Sage", "personality": "Curious"}
-                details[field] = "x" * 1000
+                details[field] = "x" * limit
                 command = make_message(
                     user_id=user_id,
                     content="!character create Aria | wizard | 10 10 10 10 10 10 | Tall | "
@@ -3375,7 +4514,7 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await main.on_message(command)
                 self.assertIn("Character created", command.reply.await_args.args[0])
-                self.assertEqual(getattr(app.load_game_states()[123].players[user_id], field), "x" * 1000)
+                self.assertEqual(getattr(app.load_game_states()[123].players[user_id], field), "x" * limit)
                 details[field] += "x"
                 rejected = make_message(
                     user_id=user_id + 10,
@@ -3383,7 +4522,7 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
                             f"{details['race']} | {details['background']} | {details['personality']}",
                 )
                 await main.on_message(rejected)
-                self.assertIn(f"{field.title()} must be at most 1000 characters", rejected.reply.await_args.args[0])
+                self.assertIn(f"{field.title()} must be at most {limit} characters", rejected.reply.await_args.args[0])
                 self.assertNotIn(user_id + 10, app.game_states[123].players)
 
         updated = make_message(content="!character personality " + "y" * 1000)
@@ -3393,6 +4532,28 @@ class LanternKeeperTests(unittest.IsolatedAsyncioTestCase):
         await main.on_message(rejected)
         self.assertIn("Personality must be at most 1000 characters", rejected.reply.await_args.args[0])
         self.assertEqual(app.load_game_states()[123].players[1].personality, "y" * 1000)
+
+    async def test_dm_background_edit_accepts_5000_and_rejects_5001(self):
+        self.authorize_player()
+        command = make_message(gm=True, content="!dm character set <@1> | background | " + "b" * 5000)
+        await main.on_message(command)
+        self.assertIn("Updated", command.reply.await_args.args[0])
+        self.assertEqual(app.load_game_states()[123].players[1].background, "b" * 5000)
+        rejected = make_message(gm=True, content="!dm character set <@1> | background | " + "c" * 5001)
+        await main.on_message(rejected)
+        self.assertIn("5000", rejected.reply.await_args.args[0])
+        self.assertEqual(app.load_game_states()[123].players[1].background, "b" * 5000)
+
+    async def test_character_import_background_limit(self):
+        data = character_sheet()
+        data["background"] = "b" * 5000
+        state = gamestate.GameStateManager()
+        player, _ = await characters.create_character(state, 1, data, 123, 1, freeform_import=True)
+        self.assertEqual(len(player.background), 5000)
+        data["background"] += "b"
+        with self.assertRaisesRegex(ValueError, "5000"):
+            await characters.create_character(state, 2, data, 123, 1, freeform_import=True)
+        self.assertNotIn(2, state.players)
 
     def test_old_characters_load_without_description_or_personality(self):
         state = gamestate.GameStateManager()
